@@ -54,10 +54,11 @@ fn commit(dir: &Path, new: Vec<String>, op: &str, as_json: bool) -> Result<Strin
     Ok(if as_json { r.to_string() } else { checks::text(&r) })
 }
 
-fn bridge(method: &str, params: Value) -> Result<Value, String> {
+fn bridge(method: &str, params: Value) -> Result<Value, String> { bridge_t(method, params, 300) }
+fn bridge_t(method: &str, params: Value, timeout_s: u64) -> Result<Value, String> {
     let port = std::env::var("JM_BRIDGE_PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(9877u16);
     let mut st = std::net::TcpStream::connect(("127.0.0.1", port)).map_err(|e| format!("cannot reach the Blender bridge on 127.0.0.1:{port}: {e}. Is the Just Move add-on enabled and its server started?"))?;
-    st.set_read_timeout(Some(std::time::Duration::from_secs(300))).ok();
+    st.set_read_timeout(Some(std::time::Duration::from_secs(timeout_s))).ok();
     let req = json!({"id": 1, "method": method, "params": params});
     st.write_all((req.to_string() + "\n").as_bytes()).map_err(|e| e.to_string())?;
     let mut line = String::new();
@@ -105,6 +106,105 @@ pub fn render_bytes(a: &Value) -> Result<(Vec<u8>, String), String> {
     let out = render_png(&sv, &c, a, Some(dir.join("mesh.json")))?;
     if let Some(p) = a["out"].as_str() { fs::write(p, &out.0).map_err(|e| e.to_string())?; }
     Ok(out)
+}
+
+fn num(a: &Value, k: &str) -> Option<f64> { a[k].as_f64().or(a[k].as_str().and_then(|x| x.trim().parse().ok())) }
+fn flag(a: &Value, k: &str) -> bool { a[k] == true || a[k] == "true" }
+
+/// Frame indices for a video: from..=to (times, default the whole clip), every Nth frame.
+fn video_frames(a: &Value, c: &Compiled) -> Result<(Vec<usize>, usize), String> {
+    let last = c.frames.len() - 1;
+    let at = |k: &str, d: usize| -> Result<usize, String> { match a[k].as_str() { Some(t) => Ok(((lang::parse_time(t.trim())?.secs(c.fps) * c.fps).round() as usize).min(last)), None => Ok(d) } };
+    let (from, to) = (at("from", 0)?, at("to", last)?);
+    if from > to { return Err(format!("'from' (frame {from}) is after 'to' (frame {to})")); }
+    let every = num(a, "every").unwrap_or(1.0).max(1.0) as usize;
+    Ok(((from..=to).step_by(every).collect(), every))
+}
+
+fn video_out(a: &Value, dir: &Path, default: &str) -> Result<PathBuf, String> {
+    let p = a["out"].as_str().map(PathBuf::from).unwrap_or_else(|| dir.join(default));
+    if !p.extension().is_some_and(|e| e.eq_ignore_ascii_case("mp4")) { return Err(format!("{}: output must end in .mp4", p.display())); }
+    if let Some(d) = p.parent() { if !d.as_os_str().is_empty() { fs::create_dir_all(d).map_err(|e| e.to_string())?; } }
+    Ok(std::path::absolute(&p).unwrap_or(p))
+}
+
+fn finish_video(a: &Value, out: &Path, mp4: &[u8], summary: String) -> Result<String, String> {
+    fs::write(out, mp4).map_err(|e| format!("cannot write {}: {e}", out.display()))?;
+    let size = if mp4.len() >= 1_000_000 { format!("{:.1} MB", mp4.len() as f64 / 1e6) } else { format!("{} KB", mp4.len().div_ceil(1000)) };
+    let mut msg = format!("wrote {} ({size}): {summary}", out.display());
+    if flag(a, "open") { match crate::video::open_with_system(out) { Ok(()) => msg += "\nopened in the system video player", Err(e) => msg += &format!("\nwarn: {e}") } }
+    Ok(msg + "\nnote: this is for a person to watch; a model cannot see MP4 output, so use render for your own check")
+}
+
+fn video_core(dir: &Path, a: &Value) -> Result<String, String> {
+    let sv = solver(dir)?;
+    let c = build(&sv, &lines(dir))?;
+    let (frames, every) = video_frames(a, &c)?;
+    let views: Vec<String> = a["views"].as_str().unwrap_or("front,side,three_quarter").split(',').map(|v| v.trim().to_string()).collect();
+    let size = num(a, "size").unwrap_or(320.0) as usize;
+    let mesh_path = a["mesh"].as_str().map(PathBuf::from).unwrap_or(dir.join("mesh.json"));
+    let mesh = match Some(mesh_path).filter(|p| p.exists() && !flag(a, "mannequin")) {
+        Some(p) => Some(crate::render::Mesh::from_json(&serde_json::from_str(&rd(&p)?).map_err(|e| format!("{}: {e}", p.display()))?, &sv)?),
+        None => None,
+    };
+    let fps = c.fps / every as f64;
+    let out = video_out(a, dir, "preview.mp4")?;
+    let (mp4, info) = crate::render::video(&sv, &c, &crate::render::VideoOptions { frames: &frames, views: &views, size, mesh: mesh.as_ref(), follow: flag(a, "follow"), fps })?;
+    let what = match &mesh { Some(m) => format!("skinned mesh, {} triangles", m.tris.len()), None => "bone mannequin (no mesh in this session; host_mesh fetches the real one)".into() };
+    finish_video(a, &out, &mp4, format!("{} frames ({}..{}{}), {:.2} s at {:.2} fps, {}x{}, views {} left to right, {}camera, {what}; rendered and encoded in {:.1} s",
+        info.frames, frames[0], frames[frames.len() - 1], if every > 1 { format!(" every {every}") } else { String::new() }, info.frames as f64 / fps, fps, info.width, info.height, views.join(","), if flag(a, "follow") { "follow " } else { "fixed " }, info.seconds_render))
+}
+
+fn video_host(dir: &Path, a: &Value) -> Result<String, String> {
+    let t0 = std::time::Instant::now();
+    let sv = solver(dir)?;
+    let c = build(&sv, &lines(dir))?;
+    let (frames, every) = video_frames(a, &c)?;
+    let start = num(a, "start_frame").unwrap_or(1.0) as i64;
+    let views: Vec<String> = a["views"].as_str().unwrap_or("front,side,three_quarter").split(',').map(|v| v.trim().to_string()).collect();
+    let size = ((num(a, "size").unwrap_or(320.0) as usize).clamp(64, 1024) / 2) * 2;
+    if size * views.len() > 4096 { return Err("video would be wider than 4096 px; use fewer views or a smaller size".into()); }
+    let out = video_out(a, dir, "preview_blender.mp4")?;
+    let tmp = std::env::temp_dir().join(format!("jm_video_{}_{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0)));
+    fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
+    let scene: Vec<i64> = frames.iter().map(|&f| f as i64 + start).collect();
+    // the core calls the right-side view side_r, the bridge calls it right; accept both
+    let bviews: Vec<String> = views.iter().map(|v| if v == "side_r" { "right".to_string() } else { v.clone() }).collect();
+    let mut p = json!({"frames": scene, "views": bviews, "size": size, "sheet": false, "out_dir": tmp.to_string_lossy()});
+    if let Some(arm) = a["armature"].as_str() { p["armature"] = json!(arm); }
+    if let Some(e) = a["engine"].as_str() { p["engine"] = json!(e); }
+    let stale = match fs::read_to_string(dir.join("applied.jm")) {
+        Ok(t) if t == lines(dir).join("\n") => None,
+        Ok(_) => Some("WARNING: the script changed since the last host_apply, so Blender is showing an older version of the motion; run host_apply and render again"),
+        Err(_) => Some("WARNING: host_apply has not been run for this session, so the video shows whatever animation the Blender scene already had"),
+    };
+    let timeout = num(a, "timeout").unwrap_or(3600.0).max(10.0) as u64;
+    let r = bridge_t("render.views", p, timeout);
+    let res = (|| -> Result<String, String> {
+        let r = r?;
+        let imgs = r["images"].as_array().ok_or("bridge returned no images")?;
+        let find = |f: i64, v: &str| imgs.iter().find(|i| i["frame"].as_i64() == Some(f) && i["view"].as_str() == Some(v)).and_then(|i| i["path"].as_str()).map(PathBuf::from);
+        let fps = c.fps / every as f64;
+        let mut mp4 = crate::video::Mp4::new(size * views.len(), size, fps)?;
+        let w = size * views.len();
+        for (fi, &sf) in scene.iter().enumerate() {
+            let mut row = vec![0u8; w * size * 3];
+            for (vi, v) in views.iter().enumerate() {
+                let path = find(sf, &bviews[vi]).ok_or(format!("bridge did not render frame {sf} view {v}"))?;
+                let (tw, th, px) = crate::video::png_rgb(&path)?;
+                if tw != size || th != size { return Err(format!("{}: expected {size}x{size}, got {tw}x{th}", path.display())); }
+                for y in 0..size { row[(y * w + vi * size) * 3..(y * w + vi * size + size) * 3].copy_from_slice(&px[y * size * 3..(y + 1) * size * 3]); }
+                crate::render::stamp(&mut row, w, vi * size + 6, 6, &format!("f{} {:.2}s {}", frames[fi], frames[fi] as f64 / c.fps, v.replace("three_quarter", "3/4").replace('_', " ")), 2);
+            }
+            mp4.push(&row)?;
+        }
+        let mp4b = mp4.finish()?;
+        let notes = r["notes"].as_array().map(|n| n.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join("; ")).unwrap_or_default();
+        finish_video(a, &out, &mp4b, format!("{} frames (scene {}..{}{}), {:.2} s at {:.2} fps, {}x{}, views {} left to right, Blender engine {}, bridge render {} s, total {:.1} s{}",
+            scene.len(), scene[0], scene[scene.len() - 1], if every > 1 { format!(" every {every}") } else { String::new() }, scene.len() as f64 / fps, fps, w, size, views.join(","), r["engine"].as_str().unwrap_or("?"), r["seconds"], t0.elapsed().as_secs_f64(), if notes.is_empty() { String::new() } else { format!("; bridge notes: {notes}") }))
+    })();
+    fs::remove_dir_all(&tmp).ok();
+    res.map(|m| match stale { Some(w) => format!("{m}\n{w}"), None => m })
 }
 
 pub fn call(tool: &str, a: &Value) -> Result<String, String> {
@@ -183,6 +283,8 @@ pub fn call(tool: &str, a: &Value) -> Result<String, String> {
                     let mut p = json!({"clip": sv.export(&c), "action": a["action"].as_str().unwrap_or(&c.name), "start_frame": a["start_frame"].as_i64().or(a["start_frame"].as_str().and_then(|x| x.parse().ok())).unwrap_or(1), "replace": true});
                     if let Some(arm) = a["armature"].as_str() { p["armature"] = json!(arm); }
                     let r = bridge("clip.apply", p)?;
+                    // remembered so host_video can tell when Blender holds an older version of the script
+                    wr(&dir.join("applied.jm"), &lines(&dir).join("\n")).ok();
                     let err = r["verify_max_error_m"].as_f64();
                     Ok(format!("applied: {r}{}", match err { Some(e) if e > 0.001 => format!("\nWARNING: Blender disagrees with the core by {e:.4} m; the rig description or mapping is off"), None => "\nwarn: bridge did not report verify_max_error_m".into(), _ => String::new() }))
                 }
@@ -225,6 +327,8 @@ pub fn call(tool: &str, a: &Value) -> Result<String, String> {
             let r = checks::analyse(&sv, &c, None, "compile");
             Ok(if as_json { r.to_string() } else { checks::text(&r) })
         }
+        "video" => video_core(&dir, a),
+        "host_video" => video_host(&dir, a),
         "host_ping" => Ok(bridge("ping", json!({}))?.to_string()),
         "host_scene" => Ok(bridge("scene.info", json!({}))?.to_string()),
         "host_rig" => {
@@ -255,6 +359,8 @@ pub const TOOLS: &[(&str, &str, &[(&str, &str, bool)])] = &[
     ("rollback", "Restore a checkpoint.", &[("session", "session name", false), ("name", "checkpoint name", true)]),
     ("render", "Shaded contact sheet with no Blender: one column per time, one row per view. Uses the rig's real skinned mesh if host_mesh has fetched it, else a bone mannequin. Over MCP the image is returned directly.", &[("session", "session name", false), ("out", "output .png path", false), ("times", "comma list like 0s,0.5s,1s (default: 6 evenly spaced)", false), ("views", "comma list: front,back,side,side_r,three_quarter,top (default front,side,three_quarter)", false), ("size", "pixels per cell (default 256)", false), ("mannequin", "true to force the bone mannequin", false)]),
     ("host_mesh", "Fetch the rig's skinned mesh from Blender once, so render can draw the real character without Blender afterwards.", &[("session", "session name", false), ("armature", "armature name", false), ("max_triangles", "default 30000", false)]),
+    ("video", "MP4 preview of the clip with no Blender, for a person to watch: the same renderer as render, every frame, views side by side. Writes the file and returns its path (a model cannot watch it; use render to check poses yourself).", &[("session", "session name", false), ("out", "output .mp4 path (default <session dir>/preview.mp4)", false), ("from", "start time, e.g. 0.5s (default clip start)", false), ("to", "end time (default clip end)", false), ("views", "comma list, left to right: front,back,side,side_r,three_quarter,top (default front,side,three_quarter)", false), ("size", "pixels per view, height of the video (default 320)", false), ("every", "render every Nth frame; playback stays real time (default 1)", false), ("follow", "true: camera follows the hips across the floor instead of a fixed framing", false), ("mannequin", "true to force the bone mannequin", false), ("open", "true: open the file in the system video player", false)]),
+    ("host_video", "MP4 preview rendered by Blender on the real character (run host_apply first so the scene holds the clip). Same layout as video; slower, uses Blender's preview render (Workbench in the UI).", &[("session", "session name", false), ("out", "output .mp4 path (default <session dir>/preview_blender.mp4)", false), ("from", "start time (default clip start)", false), ("to", "end time (default clip end)", false), ("views", "comma list: front,back,side,side_r (or right),top,three_quarter (default front,side,three_quarter)", false), ("size", "pixels per view (default 320)", false), ("every", "render every Nth frame (default 1)", false), ("start_frame", "scene frame the clip starts on, as given to host_apply (default 1)", false), ("armature", "armature name", false), ("engine", "auto, workbench, eevee or cycles (default auto)", false), ("timeout", "seconds to wait for Blender (default 3600)", false), ("open", "true: open the file in the system video player", false)]),
     ("svg", "Write a stick-figure contact sheet (front and side views) without Blender.", &[("session", "session name", false), ("out", "output .svg path", true), ("times", "comma list like 0s,0.5s,1s", false)]),
     ("export", "Write the clip as jm.clip/1 JSON.", &[("session", "session name", false), ("out", "output path", true)]),
     ("host_apply", "Bake the clip onto the armature in Blender as an action and verify joint positions against the core.", &[("session", "session name", false), ("armature", "armature name", false), ("action", "action name", false), ("start_frame", "scene start frame (default 1)", false)]),

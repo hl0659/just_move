@@ -26,8 +26,8 @@ pub fn serve() {
             "tools/list" => Ok(json!({"tools": api::TOOLS.iter().map(|(name, desc, params)| {
                 let props: serde_json::Map<String, Value> = params.iter().map(|(p, d, _)| {
                     let ty = match *p {
-                        "n" | "size" | "max_triangles" | "start_frame" => "integer",
-                        "json" | "mannequin" => "boolean",
+                        "n" | "size" | "max_triangles" | "start_frame" | "every" | "timeout" => "integer",
+                        "json" | "mannequin" | "follow" | "open" => "boolean",
                         _ => "string",
                     };
                     (p.to_string(), json!({"type": ty, "description": d}))

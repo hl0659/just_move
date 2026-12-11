@@ -8,6 +8,7 @@ mod mcp;
 mod render;
 mod rig;
 mod svg;
+mod video;
 #[cfg(test)]
 mod tests;
 
@@ -27,6 +28,10 @@ fn main() {
         let key = match x.as_str() { "-s" => Some("session".to_string()), "-o" => Some("out".to_string()), "-n" => Some("n".to_string()), k if k.starts_with("--") => Some(k[2..].to_string()), _ => None };
         match key {
             Some(k) if k == "json" => { a.insert(k, json!(true)); }
+            // switches: bare `--follow`, or `--follow true|false`
+            Some(k) if matches!(k.as_str(), "follow" | "open" | "mannequin") => {
+                match args.get(i + 1).map(|v| v.as_str()) { Some(v @ ("true" | "false")) => { a.insert(k, json!(v == "true")); i += 1; } _ => { a.insert(k, json!(true)); } }
+            }
             Some(k) => { i += 1; match args.get(i) { Some(v) => { a.insert(k, json!(v)); } None => { eprintln!("ERR --{k} needs a value"); std::process::exit(2); } } }
             None => pos.push(x.clone()),
         }

@@ -24,6 +24,11 @@ Command line form: `jm COMMAND -s SESSION [main argument] [--option value]`, for
    (views: front, back, side, side_r, three_quarter, top). It draws a capsule mannequin unless
    `host_mesh` has fetched the rig's real mesh once, then it draws the real character.
    `host_render` is the slower Blender render with materials; `svg` is a stick-figure sheet.
+   **Show the person:** `video` writes an MP4 of the whole clip (same renderer, every frame, views
+   side by side, real-time playback) for the user to watch; `video --follow` keeps a travelling body
+   centred, `--from 0.5s --to 2s` and `--every 2` shorten it, `--open` starts their video player.
+   `host_video` does the same with Blender on the real character, after `host_apply`. You cannot
+   watch an MP4 yourself: use `render` for your own checks and hand the video to the person.
 5. `checkpoint NAME` before experiments, `rollback NAME` to return.
 6. `host_apply` bakes it in Blender (or `export` writes the clip file).
 

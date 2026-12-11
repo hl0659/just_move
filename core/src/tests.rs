@@ -412,3 +412,111 @@ fn maps_metahuman_fingers_and_ignores_correctives() {
         assert!(!prof.chains.keys().any(|k| k.contains(bad)), "corrective/helper leaked into chains: {bad} in {:?}", prof.chains.keys().collect::<Vec<_>>());
     }
 }
+
+/// Walk the top-level and nested MP4 boxes; returns (path, body) for every box found.
+fn mp4_boxes(b: &[u8], prefix: &str, out: &mut Vec<(String, Vec<u8>)>) {
+    let mut i = 0;
+    while i + 8 <= b.len() {
+        let size = u32::from_be_bytes(b[i..i + 4].try_into().unwrap()) as usize;
+        assert!(size >= 8 && i + size <= b.len(), "bad box size {size} at {i} under '{prefix}'");
+        let kind = String::from_utf8_lossy(&b[i + 4..i + 8]).to_string();
+        let body = &b[i + 8..i + size];
+        let path = format!("{prefix}/{kind}");
+        out.push((path.clone(), body.to_vec()));
+        match kind.as_str() {
+            "moov" | "trak" | "mdia" | "minf" | "stbl" | "dinf" => mp4_boxes(body, &path, out),
+            "stsd" => mp4_boxes(&body[8..], &path, out),
+            "avc1" => mp4_boxes(&body[78..], &path, out),
+            _ => {}
+        }
+        i += size;
+    }
+}
+
+/// Decode every sample of our MP4 with OpenH264 and return the frames as RGB8.
+fn mp4_decode(mp4: &[u8]) -> (usize, usize, Vec<Vec<u8>>) {
+    let mut bx = vec![];
+    mp4_boxes(mp4, "", &mut bx);
+    let get = |p: &str| bx.iter().find(|x| x.0 == p).unwrap_or_else(|| panic!("no box {p}")).1.clone();
+    let avcc = get("/moov/trak/mdia/minf/stbl/stsd/avc1/avcC");
+    let sps_len = u16::from_be_bytes([avcc[6], avcc[7]]) as usize;
+    let sps = &avcc[8..8 + sps_len];
+    let pps_len = u16::from_be_bytes([avcc[9 + sps_len], avcc[10 + sps_len]]) as usize;
+    let pps = &avcc[11 + sps_len..11 + sps_len + pps_len];
+    let stsz = get("/moov/trak/mdia/minf/stbl/stsz");
+    let n = u32::from_be_bytes(stsz[8..12].try_into().unwrap()) as usize;
+    let sizes: Vec<usize> = (0..n).map(|i| u32::from_be_bytes(stsz[12 + i * 4..16 + i * 4].try_into().unwrap()) as usize).collect();
+    let stco = get("/moov/trak/mdia/minf/stbl/stco");
+    let mut off = u32::from_be_bytes(stco[8..12].try_into().unwrap()) as usize;
+    assert_eq!(&mp4[off - 4..off], b"mdat", "chunk offset does not point at the mdat payload");
+    let mut dec = openh264::decoder::Decoder::new().unwrap();
+    let mut frames = vec![];
+    let (mut w, mut h) = (0, 0);
+    for (i, sz) in sizes.iter().enumerate() {
+        let mut annexb = vec![];
+        if i == 0 { for p in [sps, pps] { annexb.extend_from_slice(&[0, 0, 0, 1]); annexb.extend_from_slice(p); } }
+        let mut j = off;
+        while j < off + sz { let l = u32::from_be_bytes(mp4[j..j + 4].try_into().unwrap()) as usize; annexb.extend_from_slice(&[0, 0, 0, 1]); annexb.extend_from_slice(&mp4[j + 4..j + 4 + l]); j += 4 + l; }
+        assert_eq!(j, off + sz, "sample {i} NAL lengths do not add up");
+        off += sz;
+        if let Some(yuv) = dec.decode(&annexb).unwrap() {
+            use openh264::formats::YUVSource;
+            (w, h) = yuv.dimensions();
+            let mut rgb = vec![0; w * h * 3];
+            yuv.write_rgb8(&mut rgb);
+            frames.push(rgb);
+        }
+    }
+    for yuv in dec.flush_remaining().unwrap() { use openh264::formats::YUVSource; let mut rgb = vec![0; w * h * 3]; yuv.write_rgb8(&mut rgb); frames.push(rgb); }
+    (w, h, frames)
+}
+
+#[test]
+fn mp4_preview_is_a_valid_playable_file() {
+    let s = solver("demo_wolf");
+    let c = build(&s, &example("creature_roar.jm"));
+    let views = vec!["front".to_string(), "side".to_string()];
+    let frames: Vec<usize> = (0..c.frames.len()).step_by(4).collect();
+    let (mp4, info) = crate::render::video(&s, &c, &crate::render::VideoOptions { frames: &frames, views: &views, size: 96, mesh: None, follow: false, fps: c.fps / 4.0 }).unwrap();
+    assert_eq!((info.width, info.height, info.frames), (192, 96, frames.len()));
+    let mut bx = vec![];
+    mp4_boxes(&mp4, "", &mut bx);
+    let names: Vec<&str> = bx.iter().map(|x| x.0.as_str()).collect();
+    for want in ["/ftyp", "/moov/mvhd", "/moov/trak/tkhd", "/moov/trak/mdia/mdhd", "/moov/trak/mdia/hdlr", "/moov/trak/mdia/minf/stbl/stts", "/moov/trak/mdia/minf/stbl/stss", "/mdat"] {
+        assert!(names.contains(&want), "missing {want}: {names:?}");
+    }
+    // duration = frames / fps, in the media timescale
+    let mdhd = &bx.iter().find(|x| x.0 == "/moov/trak/mdia/mdhd").unwrap().1;
+    let (ts, dur) = (u32::from_be_bytes(mdhd[12..16].try_into().unwrap()) as f64, u32::from_be_bytes(mdhd[16..20].try_into().unwrap()) as f64);
+    assert!((dur / ts - frames.len() as f64 / (c.fps / 4.0)).abs() < 1e-3, "duration {} s", dur / ts);
+    // first sample is a sync sample
+    let stss = &bx.iter().find(|x| x.0 == "/moov/trak/mdia/minf/stbl/stss").unwrap().1;
+    assert_eq!(u32::from_be_bytes(stss[8..12].try_into().unwrap()), 1);
+    // every frame decodes, at the right size, and shows the light background and a body
+    let (w, h, dec) = mp4_decode(&mp4);
+    assert_eq!((w, h, dec.len()), (192, 96, frames.len()));
+    let corner = &dec[0][(90 * w + 100) * 3..(90 * w + 100) * 3 + 3];
+    assert!(corner.iter().all(|&v| v > 200), "background is {corner:?}");
+    assert!(dec[0].chunks(3).filter(|p| p[0] < 170).count() > 100, "no body drawn");
+    // and the motion is in the video: the first and the middle frame differ
+    let diff: usize = dec[0].iter().zip(&dec[dec.len() / 2]).filter(|(a, b)| (**a as i32 - **b as i32).abs() > 40).count();
+    assert!(diff > 200, "first and middle frames are nearly identical ({diff} px differ)");
+}
+
+#[test]
+fn mp4_follow_camera_keeps_a_travelling_body_in_frame() {
+    let s = solver("xbot");
+    let c = build(&s, "clip walk fps 30 len 2s base stand\nat 2s { root x 3 }");
+    let views = vec!["front".to_string()];
+    let frames = vec![0, c.frames.len() - 1];
+    let centroid = |follow: bool| -> (f64, f64) {
+        let (mp4, _) = crate::render::video(&s, &c, &crate::render::VideoOptions { frames: &frames, views: &views, size: 128, mesh: None, follow, fps: 30.0 }).unwrap();
+        let (w, _, dec) = mp4_decode(&mp4);
+        let cx = |rgb: &[u8]| { let (mut sx, mut n) = (0.0, 0.0); for (i, p) in rgb.chunks(3).enumerate() { if p[0] < 170 || p[2] < 170 { sx += (i % w) as f64; n += 1.0; } } sx / n };
+        (cx(&dec[0]), cx(&dec[1]))
+    };
+    let (a, b) = centroid(false);
+    assert!((a - b).abs() > 30.0, "fixed camera: body should cross the frame ({a} -> {b})");
+    let (a, b) = centroid(true);
+    assert!((a - b).abs() < 6.0, "follow camera: body should stay put ({a} -> {b})");
+}

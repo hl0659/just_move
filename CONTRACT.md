@@ -211,6 +211,9 @@ fields. The core does not call these yet.
 Frames in bridge params are **scene frames** (`start_frame` + clip frame). Paths are absolute on the
 Blender machine. `render.views` should be fast (workbench or EEVEE, small size); several frames and views
 may be tiled into one contact sheet, in which case return one image with `"view": "sheet"`.
+(v1.3) `jm host_video` sends `render.views` every frame of the clip with `"sheet": false` and an
+`"out_dir"` the core creates, reads the per-frame PNG tiles (8 or 16 bit, RGB or RGBA) from that
+folder, and encodes the MP4 itself, then deletes the folder. Both params already existed in the bridge.
 
 The same data can travel as files when no socket is available:
 `jm map rig.json -o profile.json`, `jm compile roar.jm --rig rig.json --profile profile.json -o clip.json`.
@@ -341,3 +344,5 @@ that `jm render` needs no Blender.
   - Section 8: `bone:NAME`, `chain:NAME[i]`, chain effectors, `ref` / `layer`, `step`, `contact ... rest`.
   - Section 9: report also carries `joint_limit_count` and `airborne_frames`.
 - v1.2 (2026-12-11), additive: section 10, `jm.mesh/1`, bridge method `mesh.export`, core `render`.
+- v1.3 (2026-12-11), additive: core `video` and `host_video` (MP4 previews); section 6 documents the
+  `render.views` params `sheet` and `out_dir` that `host_video` relies on.
