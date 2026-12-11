@@ -74,7 +74,7 @@ EFFECTOR  = foot.L | foot.R | hand.L | hand.R | chain:NAME
 | `arms`, `legs` (with optional `.L` / `.R`) | the three limb bones (for lag, spring) |
 | `fingers`, `thumb`, `index`, `middle`, `ring`, `little` (optional side) | finger groups; `curl` and `spread` are weighted per joint |
 | `chain:tail`, `chain:ear.L`, `chain:ear.*` | a named chain; a value is split equally along it, so the chain curves evenly. For a straight chain that hinges at its base use `chain:tail[0]` |
-| `chain:tail[2]` | one bone of a chain, counted from 0 at the root end |
+| `chain:tail[2]`, `chain:leg.*[1]` | one bone of a chain, counted from 0 at the root end; `.*[i]` is that bone on both sides |
 | `bone:NAME`, `bone:"Some Name"` | any animatable rig bone by its own name |
 | `root` | body translation: `x` (left), `fwd`, `up` (or `drop`) |
 | `all` | every animated bone (for lag, spring) |

@@ -564,3 +564,29 @@ fn report_flags_legs_folded_into_a_crouch() {
     let r = checks::analyse(&s, &c, None, "t");
     assert!(r["checks"]["crouch"].as_array().unwrap().is_empty(), "a lifted foot was flagged: {}", r["checks"]["crouch"]);
 }
+
+/// Regression (wolf leap): a paw that lands from the air is pinned where it comes down, flat on the
+/// floor. The pin used to keep the paw's mid-air pitch, so the wrist was driven under the floor.
+#[test]
+fn a_creature_paw_landing_from_the_air_is_planted_flat() {
+    let s = solver("demo_wolf");
+    let c = build(&s, "clip leap fps 30 len 2s base tpose\n\
+        contact chain:rear.L 0s..2s rest\ncontact chain:rear.R 0s..2s rest\n\
+        contact chain:fore.L 0s..0.4s rest\ncontact chain:fore.L 1.0s..2s\ncontact chain:fore.R 0s..0.4s rest\ncontact chain:fore.R 1.0s..2s\n\
+        at 0.4s { root up 0 }\nat 0.7s { root up 0.12; chain:fore.L[1] bend 60; chain:fore.L[2] bend -30; chain:fore.R[1] bend 60; chain:fore.R[2] bend -30; bone:body_base bend -15 }\nat 1.0s { root up 0.04; chain:fore.L[1] bend 50; chain:fore.L[2] bend -30; chain:fore.R[1] bend 50; chain:fore.R[2] bend -30; bone:body_base bend -12 }\nat 1.3s { root up 0; chain:fore.L[1] bend 0; chain:fore.L[2] bend 0; chain:fore.R[1] bend 0; chain:fore.R[2] bend 0; bone:body_base bend 0 }");
+    let paw = s.rig.bones.iter().position(|b| b.name == "fore_paw_l").unwrap();
+    let rest = &s.rig.bones[paw];
+    for f in [36, 45, 59] {
+        let head = c.frames[f].heads[paw];
+        assert!((head.z - rest.head.z).abs() < 0.01, "f{f}: paw base at z {:.3}, rest {:.3}", head.z, rest.head.z);
+    }
+    // from touchdown on, neither end of the paw is under the floor
+    for f in 33..60 {
+        let tip = c.frames[f].heads[paw] + c.frames[f].w[paw] * (rest.tail - rest.head);
+        assert!(tip.z > -0.005 && c.frames[f].heads[paw].z > -0.005, "f{f}: paw under the floor, tip z {:.3}", tip.z);
+    }
+    // one bone of a chain on both sides: chain:fore.*[1] is the same as writing .L and .R
+    let a = build(&s, "clip t fps 30 len 1s base tpose\nat 0.5s { chain:fore.*[1] bend 30 }");
+    let b = build(&s, "clip t fps 30 len 1s base tpose\nat 0.5s { chain:fore.L[1] bend 30; chain:fore.R[1] bend 30 }");
+    for (x, y) in a.frames[15].heads.iter().zip(&b.frames[15].heads) { assert!((*x - *y).length() < 1e-9); }
+}
