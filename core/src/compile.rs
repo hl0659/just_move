@@ -934,21 +934,21 @@ impl Solver {
         }
         // joint guard: a creature leg's middle joints never go straight or backward (a straight joint has no
         // fold for the shape-keeping IK to scale, and FABRIK could then fold it either way), nor fold past range
-        let mut clamped: Vec<(String, usize, f64)> = vec![];
+        let mut clamped: Vec<(String, usize, f64, usize, usize)> = vec![];
         for l in self.limbs.iter().filter(|l| !l.tip_is_head && matches!(l.kind, crate::limbs::LimbKind::Leg | crate::limbs::LimbKind::Arm)) {
             for j in &l.joints {
                 let Some(v) = series.get_mut(&(j.d, j.dof)) else { continue };
                 let (lo, hi) = if j.end { (-j.max_ext, j.max_fold + 10.0) } else { (4.0f64.min(j.rest_fold), j.max_fold + 10.0) };
-                let (mut nf, mut worst) = (0, 0.0f64);
-                for x in v.iter_mut() {
+                let (mut nf, mut worst, mut fa, mut fb) = (0, 0.0f64, usize::MAX, 0);
+                for (fi, x) in v.iter_mut().enumerate() {
                     let fold = j.rest_fold + j.sign * *x;
                     let c = fold.clamp(lo, hi);
-                    if (c - fold).abs() > 1e-6 { nf += 1; worst = worst.max((c - fold).abs()); *x = j.sign * (c - j.rest_fold); }
+                    if (c - fold).abs() > 1e-6 { nf += 1; worst = worst.max((c - fold).abs()); *x = j.sign * (c - j.rest_fold); fa = fa.min(fi); fb = fb.max(fi); }
                 }
-                if nf > 0 && worst > 5.0 { match clamped.iter_mut().find(|c| c.0 == l.name) { Some(c) => { c.1 = c.1.max(nf); c.2 = c.2.max(worst); } None => clamped.push((l.name.clone(), nf, worst)) } }
+                if nf > 0 && worst > 5.0 { match clamped.iter_mut().find(|c| c.0 == l.name) { Some(c) => { c.1 = c.1.max(nf); c.2 = c.2.max(worst); c.3 = c.3.min(fa); c.4 = c.4.max(fb); } None => clamped.push((l.name.clone(), nf, worst, fa, fb)) } }
             }
         }
-        for (lab, nf, w) in &clamped { warnings.push(format!("joint guard: kept {lab} from bending backward or past its range on {nf} frames (by up to {w:.0} deg)")); }
+        for (lab, nf, w, fa, fb) in &clamped { warnings.push(format!("joint guard: kept {lab} from bending backward or past its range on {nf} frames in f{fa}-{fb} (by up to {w:.0} deg)")); }
         // FK pass
         let nd = self.driven.len();
         let val = |d: usize, k: usize, f: usize| series.get(&(d, k)).map_or(0.0, |s| s[f]);
@@ -1079,7 +1079,7 @@ impl Solver {
             }
         }
         let mut frames = Vec::with_capacity(nframes);
-        let mut guard = vec![(0usize, 0.0f64); self.limbs.len()];
+        let mut guard = vec![(0usize, 0.0f64, usize::MAX, 0usize); self.limbs.len()];
         for f in 0..nframes {
             let t = (f as f64 / fps).min(total); // the last frame can land a hair past `len`
             let wfk = &wfk_all[f];
@@ -1190,7 +1190,7 @@ impl Solver {
                     let (m, _) = shape_ik(&hs, tip + lift).unwrap_or_else(|| fabrik(&hs, tip + lift));
                     for (i, q) in m.iter().enumerate() { over[l.bones[i]] = Some((*q * wfk[l.bones[i]]).normalize()); }
                 }
-                guard[li].0 += 1; guard[li].1 = guard[li].1.max(low);
+                guard[li].0 += 1; guard[li].1 = guard[li].1.max(low); guard[li].2 = guard[li].2.min(f); guard[li].3 = guard[li].3.max(f);
             }
             let mut w = vec![DQuat::IDENTITY; nd];
             let mut corr = vec![DQuat::IDENTITY; nd];
@@ -1204,7 +1204,8 @@ impl Solver {
             let (wr, hr) = self.fk(&w, roots[f]);
             frames.push(Frame { w: wr, heads: hr, root_off: roots[f], ik, legs });
         }
-        for (li, (n, d)) in guard.iter().enumerate() { if *n > 0 { warnings.push(format!("floor guard: lifted {} out of the floor on {n} frames (up to {d:.3}m); it was not pinned there", self.limbs[li].name)); } }
+        // lifts under 1% of height (a base pose resting a hair under the floor) are done without a warning
+        for (li, (n, d, fa, fb)) in guard.iter().enumerate() { if *n > 0 && *d > 0.01 * self.rig.height { warnings.push(format!("floor guard: lifted {} out of the floor on {n} frames in f{fa}-{fb} (up to {d:.3}m); it was not pinned there", self.limbs[li].name)); } }
         let mut seen = BTreeSet::new();
         warnings.retain(|w| seen.insert(w.clone()));
         let phases_out = phases.iter().map(|(n, a, b, g)| (n.clone(), frame_of(*a), frame_of(*b), *g)).collect();

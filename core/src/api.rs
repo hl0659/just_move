@@ -281,7 +281,7 @@ pub const TOOLS: &[(&str, &str, &[(&str, &str, bool)])] = &[
     ("del", "Delete statement #n.", &[("session", "session name", false), ("n", "statement number", true)]),
     ("limbs", "List the rig's limbs (legs, arms, tails, free limbs), their group (fore/hind) and which way each joint folds, as the tool found them.", &[("session", "session name", false)]),
     ("expand", "Print the ordinary statements a recipe (leap, pounce, shakeoff) stands for. Paste them over the recipe with set/del/op to edit them.", &[("session", "session name", false), ("n", "statement number of the recipe", true)]),
-    ("show", "Show the numbered script. The output is itself a valid script.", &[("session", "session name", false)]),
+    ("show", "Show the numbered script (#N before each statement; remove the numbers to get a script file).", &[("session", "session name", false)]),
     ("report", "Recompute the checks for the whole clip.", &[("session", "session name", false), ("json", "true for JSON", false)]),
     ("look", "Numeric view of one or more frames: joint positions, solved knee and elbow flex, lean, which IK pins are active, and authored joint values.", &[("session", "session name", false), ("time", "e.g. 0.8s or 24f, or a comma list 0.5s,0.9s", true)]),
     ("undo", "Undo the last change.", &[("session", "session name", false)]),

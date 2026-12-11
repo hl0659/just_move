@@ -18,8 +18,8 @@ Command line form: `jm COMMAND -s SESSION [main argument] [--option value]`, for
 2. `op "clip NAME fps 30 len 3s base stand"` first, then contacts, poses and keys, one `op` at a time.
 3. Read each report. Fix what it flags with `set N "..."`, `del N` or `undo`.
 4. `look 0.9s` (or `look 0.5s,0.9s,1.3s`) gives joint positions, solved knee and elbow flex, body
-   lean and which pins are active, as numbers. `show` prints the numbered script, which is itself a
-   valid script file.
+   lean and which pins are active, as numbers. `show` prints the numbered script; with the `#N `
+   numbers removed it is a valid script file.
    **Look at it:** `render` draws a shaded contact sheet with no Blender in about 0.2 s: one column
    per time, one row per view, labelled with frame and time, left side blue and right side red on
    the mannequin. `render --times 0s,0.6s,1.1s --views front,side,three_quarter --size 256 --out x.png`
@@ -219,7 +219,7 @@ script. Every op re-simulates, about 5 s on a 3.6 s clip, so add it once the key
 Read the `physics:` report line: rise and landing time versus your keys, how far from the keyed spot it
 landed, how hard the helper pushed, and how far the body lagged behind your poses. While a paw is
 planted a helper force on the root still follows your root keys (it stands in for balance control), so
-standing and pushing off are only partly physical. See SHORTCUTS.md, physics section.
+standing and pushing off are only partly physical.
 
 ## Limbs
 
