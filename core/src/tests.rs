@@ -606,4 +606,9 @@ fn report_flags_legs_folded_into_a_crouch() {
     let rear = cr.iter().find(|x| x["effector"] == "chain:rear.L").expect("the rear legs fold");
     assert!(rear["min_pct"].as_f64().unwrap() < 85.0 && (rear["frame"].as_i64().unwrap() - 30).abs() <= 1, "{rear}");
     assert!(checks::text(&r).contains("chain:rear.L"), "{}", checks::text(&r));
+    // a foot in the air during a step is not a crouch
+    let s = solver("xbot");
+    let c = build(&s, "clip st fps 30 len 2s\ncontact foot.L 0s..2s rest\ncontact foot.R 0s..0.5s rest\nstep foot.R 0.5s..1.5s by (0 0) lift 0.25 peak 0.7\ncontact foot.R 1.5s..2s");
+    let r = checks::analyse(&s, &c, None, "t");
+    assert!(r["checks"]["crouch"].as_array().unwrap().is_empty(), "a lifted foot was flagged: {}", r["checks"]["crouch"]);
 }
