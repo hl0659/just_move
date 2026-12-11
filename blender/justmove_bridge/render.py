@@ -76,31 +76,31 @@ def _stick_mesh(arm, name):
     return me
 
 
-def _clay(name, color):
+def _clay(name, color, cell):
+    """One override material for the whole preview: clay on the character, a
+    checker on the floor (told apart by object pass index, so no user object
+    or material is modified)."""
     mat = bpy.data.materials.new(name)
     mat.diffuse_color = (*color, 1.0)
-    mat.use_nodes = True
-    bsdf = next((n for n in mat.node_tree.nodes if n.type == 'BSDF_PRINCIPLED'), None)
-    if bsdf:
-        bsdf.inputs["Base Color"].default_value = (*color, 1.0)
-        bsdf.inputs["Roughness"].default_value = 0.7
-    return mat
-
-
-def _floor_mat(name, cell):
-    mat = bpy.data.materials.new(name)
-    mat.diffuse_color = (0.55, 0.55, 0.57, 1.0)
     mat.use_nodes = True
     nt = mat.node_tree
     bsdf = next((n for n in nt.nodes if n.type == 'BSDF_PRINCIPLED'), None)
     if bsdf:
+        bsdf.inputs["Roughness"].default_value = 0.7
         chk = nt.nodes.new("ShaderNodeTexChecker")
         chk.inputs["Scale"].default_value = 1.0 / cell
         chk.inputs["Color1"].default_value = (0.62, 0.62, 0.64, 1)
-        chk.inputs["Color2"].default_value = (0.45, 0.45, 0.48, 1)
+        chk.inputs["Color2"].default_value = (0.42, 0.42, 0.46, 1)
         co = nt.nodes.new("ShaderNodeTexCoord")
         nt.links.new(co.outputs["Object"], chk.inputs["Vector"])
-        nt.links.new(chk.outputs["Color"], bsdf.inputs["Base Color"])
+        info = nt.nodes.new("ShaderNodeObjectInfo")
+        mix = nt.nodes.new("ShaderNodeMix")
+        mix.data_type = 'RGBA'
+        mix.clamp_factor = True
+        mix.inputs["A"].default_value = (*color, 1.0)
+        nt.links.new(info.outputs["Object Index"], mix.inputs["Factor"])
+        nt.links.new(chk.outputs["Color"], mix.inputs["B"])
+        nt.links.new(mix.outputs["Result"], bsdf.inputs["Base Color"])
     return mat
 
 
@@ -194,7 +194,8 @@ def render_views(arm, frames=None, views=None, size=512, sheet=True, engine="aut
             bg.inputs[0].default_value = (0.82, 0.84, 0.88, 1)
             bg.inputs[1].default_value = 0.9
         tmp.world = world
-        clay = _clay("JM_preview_clay", (0.80, 0.45, 0.25))
+        cell = 0.25
+        clay = _clay("JM_preview_clay", (0.80, 0.45, 0.25), cell)
         made["mats"].append(clay)
         if not stick:
             for m in meshes:
@@ -203,6 +204,8 @@ def render_views(arm, frames=None, views=None, size=512, sheet=True, engine="aut
             tmp.collection.objects.link(arm)
             if shading == "clay":
                 tmp.view_layers[0].material_override = clay
+            else:
+                notes.append("shading=material uses the character's own materials; textures may slow the render")
         stick_ob = None
         if stick:
             me = bpy.data.meshes.new("JM_preview_stick")
@@ -216,10 +219,10 @@ def render_views(arm, frames=None, views=None, size=512, sheet=True, engine="aut
         fme.from_pydata([(center.x - fs, center.y - fs, 0), (center.x + fs, center.y - fs, 0),
                          (center.x + fs, center.y + fs, 0), (center.x - fs, center.y + fs, 0)], [], [(0, 1, 2, 3)])
         fob = bpy.data.objects.new("JM_preview_floor", fme)
-        fmat = _floor_mat("JM_preview_floor", max(0.25, round(ext.z / 8, 2)))
-        fme.materials.append(fmat)
+        fme.materials.append(clay)
+        fob.pass_index = 1
         tmp.collection.objects.link(fob)
-        made["objects"].append(fob); made["meshes"].append(fme); made["mats"].append(fmat)
+        made["objects"].append(fob); made["meshes"].append(fme)
         # light
         sun = bpy.data.lights.new("JM_preview_sun", 'SUN')
         sun.energy = 3.0
@@ -252,8 +255,7 @@ def render_views(arm, frames=None, views=None, size=512, sheet=True, engine="aut
             for v in views:
                 d = VIEWS[v].normalized()
                 cob.location = center - d * (radius * 3 + 2)
-                cob.rotation_euler = d.to_track_quat('-Z', 'Y').to_euler() if abs(d.z) > 0.99 \
-                    else d.to_track_quat('-Z', 'Z').to_euler()
+                cob.rotation_euler = d.to_track_quat('-Z', 'Y').to_euler()
                 # ortho scale: fit the bounds as seen from this direction
                 if v == "top":
                     span = max(ext.x, ext.y)
@@ -306,5 +308,5 @@ def render_views(arm, frames=None, views=None, size=512, sheet=True, engine="aut
                 except ReferenceError:
                     pass
         user_scene.frame_set(cur_frame)
-    return {"images": result_images, "engine": eng, "notes": notes,
+    return {"images": result_images, "engine": eng, "notes": notes, "floor_checker_m": 0.25,
             "seconds": round(time.time() - t0, 2)}
