@@ -32,10 +32,15 @@ pub struct Solver {
     pub root_bone: Option<usize>,
     /// Where `ref ... from "file"` paths are resolved.
     pub ref_dir: std::path::PathBuf,
+    /// The rig faces +Y in its file and was turned 180 degrees about Z on load. Anything handed
+    /// back in the file's own space (verify heads, meshes from Blender) is turned with `to_file`.
+    pub turned: bool,
 }
 
 impl Solver {
-    pub fn new(rig: Rig, profile: &Profile) -> Result<Solver, String> {
+    pub fn new(mut rig: Rig, profile: &Profile) -> Result<Solver, String> {
+        let turned = profile.facing.trim().eq_ignore_ascii_case("+Y");
+        if turned { rig.turn_around(); }
         let mut role: Vec<Option<(String, Kind, Side, Option<(usize, usize)>)>> = vec![None; rig.bones.len()];
         let mut warnings = vec![];
         for (c, e) in &profile.map {
@@ -94,8 +99,13 @@ impl Solver {
             }
         }
         let root_bone = profile.root_bone.as_ref().and_then(|n| rig.find(n)).or(canon_ix.get("hips").map(|&d| driven[d].bone));
-        Ok(Solver { rig, driven, of_bone, canon: canon_ix, chains, warnings, root_bone, ref_dir: std::path::PathBuf::from(".") })
+        Ok(Solver { rig, driven, of_bone, canon: canon_ix, chains, warnings, root_bone, ref_dir: std::path::PathBuf::from("."), turned })
     }
+
+    /// A point in the solver's space, in the rig file's space (they differ when the rig was turned).
+    pub fn to_file(&self, p: DVec3) -> DVec3 { if self.turned { DVec3::new(-p.x, -p.y, p.z) } else { p } }
+    /// The other way: a point from the rig file (or Blender) into the solver's space.
+    pub fn from_file(&self, p: DVec3) -> DVec3 { self.to_file(p) }
 
     pub fn dof_index(&self, d: usize, dof: &str) -> Option<usize> {
         if d == ROOT { ROOT_DOFS.iter().position(|x| *x == dof).or(if dof == "drop" { Some(2) } else { None }) }
@@ -975,7 +985,7 @@ impl Solver {
         vb.sort(); vb.dedup();
         for b in vb {
             {
-                heads.insert(self.rig.bones[b].name.clone(), vf.iter().map(|&f| { let p = c.frames[f].heads[b]; serde_json::json!([r6(p.x), r6(p.y), r6(p.z)]) }).collect());
+                heads.insert(self.rig.bones[b].name.clone(), vf.iter().map(|&f| { let p = self.to_file(c.frames[f].heads[b]); serde_json::json!([r6(p.x), r6(p.y), r6(p.z)]) }).collect());
             }
         }
         serde_json::json!({

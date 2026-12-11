@@ -464,3 +464,57 @@ fn planted_creature_legs_fold_smoothly_in_a_deep_crouch() {
         }
     }
 }
+
+fn wolf_json() -> rig::RigJson {
+    let p = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/rigs/rig_demo_wolf.json");
+    serde_json::from_str(&std::fs::read_to_string(p).unwrap()).unwrap()
+}
+
+#[test]
+fn creature_facing_plus_y_is_turned_around_and_clips_do_not_change() {
+    // Hayden's Ash Hound faces +Y. The core assumes -Y, so `fwd` walked it backwards and the preview's
+    // "front" showed its tail. Turn the demo wolf around in the file and check the core notices and
+    // undoes it: same bone-local clip, verify heads handed back in the file's own space.
+    let mut j = wolf_json();
+    for b in j.bones.iter_mut() {
+        b.head = [-b.head[0], -b.head[1], b.head[2]];
+        b.tail = [-b.tail[0], -b.tail[1], b.tail[2]];
+        for k in 0..3 { b.rest[0][k] = -b.rest[0][k]; b.rest[1][k] = -b.rest[1][k]; }
+    }
+    let turned = rig::Rig::from_json(&j).unwrap();
+    let prof = rig::auto_map(&turned);
+    assert_eq!(prof.facing, "+Y", "turned wolf not detected: {:?}", prof.warnings);
+    assert_eq!(rig::auto_map(&rig::Rig::from_json(&wolf_json()).unwrap()).facing, "-Y");
+    let (a, b) = (solver("demo_wolf"), Solver::new(turned, &prof).unwrap());
+    let src = "clip w fps 30 len 1s base tpose\ncontact chain:fore.L 0s..1s rest\nat 0.5s { root fwd 0.05 up -0.05; chain:throat bend 20 side 10; chain:tail side 15 }";
+    let (ca, cb) = (build(&a, src), build(&b, src));
+    let (ea, eb) = (a.export(&ca), b.export(&cb));
+    let worst = ea["tracks"].as_array().unwrap().iter().zip(eb["tracks"].as_array().unwrap()).flat_map(|(x, y)| {
+        assert_eq!(x["bone"], y["bone"]);
+        let f = |v: &serde_json::Value| v.as_array().unwrap().iter().flat_map(|q| q.as_array().unwrap().iter().map(|n| n.as_f64().unwrap()).collect::<Vec<_>>()).collect::<Vec<_>>();
+        let mut d: Vec<f64> = f(&x["rot"]).iter().zip(f(&y["rot"])).map(|(p, q)| (p - q).abs()).collect();
+        if !x["loc"].is_null() { d.extend(f(&x["loc"]).iter().zip(f(&y["loc"])).map(|(p, q)| (p - q).abs())); }
+        d
+    }).fold(0.0, f64::max);
+    assert!(worst < 1e-5, "the turned rig gets a different clip (worst channel difference {worst})");
+    // forward is toward the head: +Y in the turned file
+    let hips = b.root_bone.unwrap();
+    let ha = &eb["verify"]["heads"][b.rig.bones[hips].name.as_str()];
+    let y0 = ha[0][1].as_f64().unwrap();
+    let ymid = ha[1][1].as_f64().unwrap().max(ha[2][1].as_f64().unwrap());
+    assert!(ymid > y0 + 0.01, "fwd moved the turned wolf toward its tail ({y0:.3} -> {ymid:.3})");
+    let ja = &ea["verify"]["heads"][a.rig.bones[a.root_bone.unwrap()].name.as_str()];
+    assert!((ja[1][1].as_f64().unwrap() + ha[1][1].as_f64().unwrap()).abs() < 1e-5, "verify heads are not in the file's own space");
+}
+
+#[test]
+fn a_jaw_under_the_head_is_its_own_chain() {
+    // The Ash Hound's head has one child, the jaw, which starts under the skull rather than at the
+    // head's tail. It used to become the last link of the neck chain, so `chain:neck bend` opened the mouth.
+    let mut j = wolf_json();
+    j.bones.retain(|b| !b.name.starts_with("ear_"));
+    let prof = rig::auto_map(&rig::Rig::from_json(&j).unwrap());
+    let holder = prof.chains.iter().find(|(_, v)| v.iter().any(|b| b == "mandible")).map(|(k, v)| (k.clone(), v.clone())).unwrap();
+    assert_eq!(holder.1, vec!["mandible".to_string()], "mandible ended up inside chain {} = {:?}", holder.0, holder.1);
+    assert!(prof.chains.values().any(|v| v.contains(&"throat_01".to_string()) && v.contains(&"skull".to_string())), "the throat chain should still reach the skull: {:?}", prof.chains);
+}
