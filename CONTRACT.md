@@ -19,6 +19,9 @@ The LLM talks to **one** MCP server: `jm mcp` (stdio). `jm` reaches Blender thro
 ## 1. Spaces and units
 
 - Core space: right-handed, **+Z up**, character faces **-Y**, character's **left is +X**. Metres.
+- (v1.3) A rig that faces **+Y** in its file is detected (`facing` in the profile) and turned 180
+  degrees about Z inside the core, so `fwd`, `side` and preview views mean the character's own front.
+  Clips are bone-local and unaffected; `verify.heads` stay in the rig.describe space.
 - (v1.1) The bridge describes the rig in **world space with the armature object's rotation and
   scale applied** ("rig.describe space"), because imported rigs often carry a 0.01 scale or a 90
   degree object rotation. Everything the core sends back (`verify.heads`) is in that same space.
@@ -341,3 +344,5 @@ that `jm render` needs no Blender.
   - Section 8: `bone:NAME`, `chain:NAME[i]`, chain effectors, `ref` / `layer`, `step`, `contact ... rest`.
   - Section 9: report also carries `joint_limit_count` and `airborne_frames`.
 - v1.2 (2026-12-11), additive: section 10, `jm.mesh/1`, bridge method `mesh.export`, core `render`.
+- v1.3 (2026-12-11), additive: profile `facing` ("-Y" default, "+Y" turned inside the core, section 1);
+  `render.views` takes `facing`; bridge method `render.video` (MP4 of a frame range) and core `host_video`.

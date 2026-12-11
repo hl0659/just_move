@@ -135,7 +135,10 @@ $J host_mesh -s roar           # optional, once: fetch the mesh so `render` draw
 $J op -s roar '...'            # author the motion
 $J host_apply -s roar          # bake keyframes; the bridge checks every bone against the core
 $J host_render -s roar --times 0s,1s
+$J host_video -s roar --out roar.mp4   # an MP4 of the whole clip, for you to watch
 ```
+
+In Blender the **Just Move** sidebar tab also has a **Render MP4 preview** button for the active armature.
 
 More in [blender/README.md](blender/README.md).
 

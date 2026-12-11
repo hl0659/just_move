@@ -24,6 +24,7 @@ Command line form: `jm COMMAND -s SESSION [main argument] [--option value]`, for
    (views: front, back, side, side_r, three_quarter, top). It draws a capsule mannequin unless
    `host_mesh` has fetched the rig's real mesh once, then it draws the real character.
    `host_render` is the slower Blender render with materials; `svg` is a stick-figure sheet.
+   `host_video --out clip.mp4` renders the whole applied clip in Blender as an MP4 for a person to watch.
 5. `checkpoint NAME` before experiments, `rollback NAME` to return.
 6. `host_apply` bakes it in Blender (or `export` writes the clip file).
 
@@ -146,8 +147,11 @@ editing keys around the start of the range moves the plant. Prefer `rest` or `st
 At the ends of a range the limb blends to and from its keyed pose over 0.1s (no blend at the clip's
 ends or where ranges join).
 Feet and ground-level chain tips are snapped to the floor and kept flat. Legs and arms use two-bone
-IK (knees forward, elbows back unless your pose already bends them another way); chains use FABRIK
-over every bone of the chain, keeping the last bone's orientation. Move `root` and the limbs follow.
+IK (knees forward, elbows back unless your pose already bends them another way). Chains keep their own
+shape: every joint folds further or straightens by the same share of the bend it has in your pose, then
+the chain swings onto the target, so a knee or hock never flips to the other side and never bends past
+straight. The last bone keeps its orientation. A nearly straight chain (a tail) uses FABRIK. Move
+`root` and the limbs follow.
 
 **step** moves a planted foot or paw to a new plant: `step foot.L 1.0s..1.3s by (0.15 0)` travels
 0.15 of body height to the character's left along an arc (`lift`, default 0.04). Put a `contact` on

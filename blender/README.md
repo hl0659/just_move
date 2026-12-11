@@ -6,7 +6,7 @@ The Blender side of Just Move. It lets the `jm` core (and through it an LLM) wor
 - **apply** a `jm.clip/1` as keyframes, on the animator's controls when the rig has them
 - **check** the result against what the core predicted, bone by bone
 - **measure** floor contact, foot slide and self-penetration on the real deformed mesh
-- **render** small multi-view contact sheets the LLM can look at
+- **render** small multi-view contact sheets the LLM can look at, and MP4 previews for a person to watch
 - **snapshot** and restore, so every apply can be undone
 
 The bridge holds no motion logic. What a roar is lives in the core. The protocol is in `CONTRACT.md` section 6.
@@ -24,7 +24,10 @@ Without the UI:
 It prints `JM_BRIDGE_READY 127.0.0.1:9877` and serves until it receives `{"method": "shutdown"}`.
 
 Then, from the core: `jm host_ping`, `jm host_rig -s t`, `jm op -s t --text "..."`, `jm host_apply -s t`,
-`jm host_render -s t --times 0s,1s`.
+`jm host_render -s t --times 0s,1s`, `jm host_video -s t --out t.mp4`.
+
+The sidebar tab also has **Render MP4 preview**: the scene's frame range of the active armature, written next to
+the .blend as `<name>_jm_preview.mp4`. Blender is busy until it finishes.
 
 ## Methods
 
@@ -39,6 +42,7 @@ Bridge extensions:
 | `snapshot.take` / `snapshot.list` / `snapshot.restore` | `armature`, `label` / `id` | `clip.apply` takes one automatically; restore brings back action, pose, switches, frame range and fps |
 | `rig.build` | `rig` (a `jm.rig/1` object or path), `name` | builds a bones-only armature from a description |
 | `file.open` / `file.save` | `path` | `.blend`, `.glb`, `.gltf`, `.vrm`, `.fbx` |
+| `render.video` | `armature`, `frame_start`, `frame_end` (scene range), `views` (`three_quarter`, `side`), `size` (384), `step` (1), `engine`, `facing` (`-Y`), `out_path` (.mp4) | renders every frame with one fixed framing, views side by side, and writes an H.264 MP4 with Blender's own writer. An old file at `out_path` is deleted first. Returns `path`, `frames`, `fps`, `size`, `seconds` |
 | `shutdown` | | headless only |
 
 Extra `clip.apply` params: `ik` (`none` default, `auto`, `legs`, `arms`, `all`; Rigify only, experimental),
@@ -51,7 +55,7 @@ Extra `clip.apply` results: `mode` (`direct` or `controls (closed loop)`), `veri
 
 Extra `render.views` params: `sheet` (default true: one image, rows are frames, columns are views),
 `sheet_format` (`png` or `jpg`), `engine` (`auto`, `CYCLES`, `BLENDER_WORKBENCH`, `BLENDER_EEVEE`), `shading`
-(`clay` or `material`), `samples`, `out_dir`.
+(`clay` or `material`), `samples`, `out_dir`, `facing` (`+Y` turns the views for a character that faces +Y).
 
 ## How clips land on a rig
 
