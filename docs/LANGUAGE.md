@@ -117,6 +117,14 @@ Chain bones take their axes from the direction the bone points at rest:
   it to the character's left.
 - `twist` always turns the bone about its own length.
 
+Folding a leg chain: each bone's `bend` is measured from its parent, and "forward" is the character's
+front, so a joint that folds the other way takes the opposite sign. On a dog or wolf foreleg tucked up
+under the chest in a leap, the upper arm swings back, the forearm folds forward and up, and the paw
+curls back: `chain:fore.*[1] bend -35; chain:fore.*[2] bend 110; chain:fore.*[3] bend -120` on a
+four-bone foreleg (checked on one rig; confirm with `look`, which shows the paw's height). Canids do not
+leap with forelegs stretched forward: they tuck them in flight and reach forward and down only just
+before touchdown, while the hind legs drive the push-off and leave the floor last.
+
 Rotation order is fixed per bone: the first value listed in the table row is applied outermost. For the upper arm that makes `raise -80 swing 30` "arm at the side, swung forward 30".
 
 ## Statements
