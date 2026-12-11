@@ -329,7 +329,7 @@ fn real_skinned_mesh_follows_the_bones() {
     // Every vertex bound mostly to one bone must keep its distance to that bone's head.
     let (mut checked, mut worst) = (0, 0.0f64);
     for (i, inf) in m.skin.iter().enumerate() {
-        if let Some(&(b, w)) = inf.iter().find(|x| x.1 > 0.98) {
+        if let Some(&(b, _w)) = inf.iter().find(|x| x.1 > 0.98) {
             let d0 = (m.verts[i] - s.rig.bones[b].head).length();
             let d1 = (posed[i] - c.frames[last].heads[b]).length();
             worst = worst.max((d0 - d1).abs());
@@ -345,4 +345,70 @@ fn real_skinned_mesh_follows_the_bones() {
     let views = vec!["three_quarter".to_string()];
     let png = crate::render::sheet(&s, &c, &crate::render::Options { frames: &[last], views: &views, size: 128, mesh: Some(&m) }).unwrap();
     assert_eq!(png_size(&png), (128, 128));
+}
+
+#[test]
+fn maps_metahuman_fingers_and_ignores_correctives() {
+    let p = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/rigs/rig_demo_ue.json");
+    let mut j: rig::RigJson = serde_json::from_str(&std::fs::read_to_string(p).unwrap()).unwrap();
+    // Strip existing fingers/twists so we can attach a MetaHuman-style finger + corrective hierarchy
+    j.bones.retain(|b| !["thumb_", "index_", "middle_", "ring_", "pinky_", "twist"].iter().any(|k| b.name.contains(k)));
+    let id = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+    let add = |bones: &mut Vec<rig::RigBoneJson>, name: &str, parent: &str, h: [f64; 3], t: [f64; 3]| {
+        bones.push(rig::RigBoneJson { name: name.into(), parent: Some(parent.into()), head: h, tail: t, rest: id, deform: true, connected: false, inherit_rotation: true });
+    };
+    // Add MetaHuman-style corrective subtrees + twist muscle leaves
+    add(&mut j.bones, "upperarm_correctiveRoot_l", "upperarm_l", [0.22, 0.0, 1.42], [0.25, 0.0, 1.42]);
+    add(&mut j.bones, "upperarm_bck_l", "upperarm_correctiveRoot_l", [0.22, 0.02, 1.42], [0.22, 0.04, 1.42]);
+    add(&mut j.bones, "upperarm_fwd_l", "upperarm_correctiveRoot_l", [0.22, -0.02, 1.42], [0.22, -0.04, 1.42]);
+    add(&mut j.bones, "upperarm_twist_02_l", "upperarm_l", [0.30, 0.0, 1.42], [0.35, 0.0, 1.42]);
+    add(&mut j.bones, "upperarm_bicep_l", "upperarm_twist_02_l", [0.30, -0.03, 1.42], [0.30, -0.05, 1.42]);
+    // Add MetaHuman-style fingers (metacarpal + 01..03 + bulge/half/slide/side_out/side_inn/palmMid helpers)
+    for (sfx, sign) in [("_l", 1.0), ("_r", -1.0)] {
+        let hand = format!("hand{sfx}");
+        let hx = sign * 0.72;
+        add(&mut j.bones, &format!("thumb_01{sfx}"), &hand, [hx, -0.02, 1.40], [hx + sign * 0.03, -0.04, 1.40]);
+        add(&mut j.bones, &format!("thumb_01_side_out{sfx}"), &format!("thumb_01{sfx}"), [hx, -0.02, 1.41], [hx, -0.02, 1.42]);
+        add(&mut j.bones, &format!("thumb_01_side_inn{sfx}"), &format!("thumb_01{sfx}"), [hx, -0.02, 1.39], [hx, -0.02, 1.38]);
+        add(&mut j.bones, &format!("thumb_02{sfx}"), &format!("thumb_01{sfx}"), [hx + sign * 0.03, -0.04, 1.40], [hx + sign * 0.06, -0.05, 1.40]);
+        add(&mut j.bones, &format!("thumb_02_bulge{sfx}"), &format!("thumb_02{sfx}"), [hx + sign * 0.03, -0.04, 1.41], [hx + sign * 0.03, -0.04, 1.42]);
+        add(&mut j.bones, &format!("thumb_03{sfx}"), &format!("thumb_02{sfx}"), [hx + sign * 0.06, -0.05, 1.40], [hx + sign * 0.08, -0.06, 1.40]);
+        for (fi, fname) in ["index", "middle", "ring", "pinky"].iter().enumerate() {
+            let y = -0.03 + fi as f64 * 0.02;
+            let meta = format!("{fname}_metacarpal{sfx}");
+            let b1 = format!("{fname}_01{sfx}");
+            let b2 = format!("{fname}_02{sfx}");
+            let b3 = format!("{fname}_03{sfx}");
+            add(&mut j.bones, &meta, &hand, [hx, y, 1.41], [hx + sign * 0.05, y, 1.41]);
+            add(&mut j.bones, &format!("{fname}_metacarpal_slide{sfx}"), &meta, [hx + sign * 0.02, y, 1.42], [hx + sign * 0.03, y, 1.42]);
+            add(&mut j.bones, &b1, &meta, [hx + sign * 0.05, y, 1.41], [hx + sign * 0.09, y, 1.41]);
+            add(&mut j.bones, &format!("{fname}_01_bulge{sfx}"), &b1, [hx + sign * 0.05, y, 1.42], [hx + sign * 0.05, y, 1.43]);
+            add(&mut j.bones, &format!("{fname}_01_half{sfx}"), &b1, [hx + sign * 0.05, y, 1.40], [hx + sign * 0.06, y, 1.40]);
+            add(&mut j.bones, &format!("{fname}_01_mcp{sfx}"), &format!("{fname}_01_half{sfx}"), [hx + sign * 0.05, y, 1.40], [hx + sign * 0.05, y, 1.39]);
+            add(&mut j.bones, &format!("{fname}_01_palmMid{sfx}"), &b1, [hx + sign * 0.05, y, 1.39], [hx + sign * 0.05, y, 1.38]);
+            add(&mut j.bones, &format!("{fname}_01_side_out{sfx}"), &b1, [hx + sign * 0.05, y - 0.01, 1.41], [hx + sign * 0.05, y - 0.02, 1.41]);
+            add(&mut j.bones, &format!("{fname}_01_side_inn{sfx}"), &b1, [hx + sign * 0.05, y + 0.01, 1.41], [hx + sign * 0.05, y + 0.02, 1.41]);
+            add(&mut j.bones, &b2, &b1, [hx + sign * 0.09, y, 1.41], [hx + sign * 0.12, y, 1.41]);
+            add(&mut j.bones, &format!("{fname}_02_bulge{sfx}"), &b2, [hx + sign * 0.09, y, 1.42], [hx + sign * 0.09, y, 1.43]);
+            add(&mut j.bones, &b3, &b2, [hx + sign * 0.12, y, 1.41], [hx + sign * 0.14, y, 1.41]);
+        }
+    }
+    let r = rig::Rig::from_json(&j).unwrap();
+    let prof = rig::auto_map(&r);
+    assert!(prof.humanoid);
+    for sfx in [".L", ".R"] {
+        for f in ["index", "middle", "ring", "little"] {
+            for ph in ["proximal", "intermediate", "distal"] {
+                assert!(prof.map.contains_key(&format!("{f}_{ph}{sfx}")), "missing {f}_{ph}{sfx}");
+            }
+        }
+        for th in ["metacarpal", "proximal", "distal"] {
+            assert!(prof.map.contains_key(&format!("thumb_{th}{sfx}")), "missing thumb_{th}{sfx}");
+        }
+    }
+    assert_eq!(prof.map["index_proximal.L"].bone, "index_01_l");
+    assert_eq!(prof.map["little_distal.R"].bone, "pinky_03_r");
+    for bad in ["upperarm_bck", "upperarm_fwd", "upperarm_bicep", "index_bulge", "index_mcp", "index_side_out", "index_palm_mid"] {
+        assert!(!prof.chains.keys().any(|k| k.contains(bad)), "corrective/helper leaked into chains: {bad} in {:?}", prof.chains.keys().collect::<Vec<_>>());
+    }
 }
