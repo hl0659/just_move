@@ -19,7 +19,7 @@ pub enum Stmt {
     Pose { name: String, parent: Option<String>, assigns: Vec<Assign> },
     At { t: Time, pose: PoseRef, ease: String, overshoot: f64, settle: Option<Time>, only: Option<Vec<String>> },
     Contact { eff: String, t0: Time, t1: Time, rest: bool },
-    Step { eff: String, t0: Time, t1: Time, by: [Len; 2], lift: Len },
+    Step { eff: String, t0: Time, t1: Time, by: [Len; 2], lift: Len, peak: Option<f64> },
     Reach { eff: String, t0: Time, t1: Time, anchor: Option<String>, off: [Len; 3], blend: Option<Time> },
     Lag { sels: Vec<String>, t: Time, step: bool },
     Spring { sels: Vec<String>, f: f64, z: f64 },
@@ -161,8 +161,17 @@ impl P {
                 let by = [self.len("step left")?, self.len("step forward")?];
                 if self.peek() != Some(&Tok::RP) { return Err("expected ')' after 2 step distances (left fwd)".into()); }
                 self.i += 1;
-                let lift = if self.eat_word("lift") { self.len("lift")? } else { Len { v: 0.04, meters: false } };
-                Stmt::Step { eff, t0, t1, by, lift }
+                let mut lift = Len { v: 0.04, meters: false };
+                let mut peak = None;
+                loop {
+                    if self.eat_word("lift") { lift = self.len("lift")?; }
+                    else if self.eat_word("peak") {
+                        let p = self.num("peak")?;
+                        if !(p > 0.0 && p < 1.0) { return Err(format!("step peak is a share of the step's time, between 0 and 1 (got {p})")); }
+                        peak = Some(p);
+                    } else { break; }
+                }
+                Stmt::Step { eff, t0, t1, by, lift, peak }
             }
             "reach" => {
                 let eff = self.word("effector")?;

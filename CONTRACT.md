@@ -307,7 +307,7 @@ warn: none
 JSON fields: `ok`, `op`, `error`, `clip {name, frames, fps, seconds}`,
 `delta {bones, frame_range, max_rot_deg {value, bone, frame}, max_pos_m {...}}`,
 `checks {foot_slide_m [{effector, max, frame}], penetration_m {max, point, frame},
-contact_gaps [{effector, max_m, frame}], joint_limits [{bone, dof, value, limit, frame}],
+contact_gaps [{effector, max_m, frame}], crouch [{effector, min_pct, frame}], joint_limits [{bone, dof, value, limit, frame}],
 max_ang_vel {deg_s, bone, frame}, com_margin_m {min, frame}, self_hits [{a, b, depth_m, frame}]}`,
 `warnings [text]`.
 
@@ -358,4 +358,5 @@ that `jm render` needs no Blender.
   `clip.apply`'s `verify_max_error_m` and `mesh.measure` are in metres too; `mesh.measure` takes an
   optional `unit_m`. Section 6 text fixed: `pose.readback` has returned world space since v1.1.
 - v1.4 (2026-12-11), additive: profile `facing` ("-Y" default, "+Y" turned inside the core, section 1);
-  `render.views` takes `facing`; bridge method `render.video` (MP4 of a frame range) and core `host_video`.
+  `render.views` takes `facing`; bridge method `render.video` (MP4 of a frame range) and core `host_video`;
+  `step ... peak SHARE` (section 8); report `checks.crouch` (section 9).
