@@ -183,7 +183,18 @@ impl Skeleton {
     }
     /// Height of the hips above the floor when standing straight.
     pub fn standing_hips_height(&self) -> f64 {
-        self.thigh() + self.shin() - self.contact_points[0][0].y
+        self.rest_hips_height()
+    }
+    /// Height of the hips above the lowest foot contact point in the T-pose.
+    pub fn rest_hips_height(&self) -> f64 {
+        let pos = self.fk(DVec3::ZERO, &[DQuat::IDENTITY; BONE_COUNT]);
+        let mut low = f64::INFINITY;
+        for e in [FOOT_L, FOOT_R] {
+            for p in self.effector_points(e, pos[EFFECTORS[e].chain.2.idx()], DQuat::IDENTITY) {
+                low = low.min(p.y);
+            }
+        }
+        -low
     }
 
     /// Bone head positions from global rotations and the hips position.

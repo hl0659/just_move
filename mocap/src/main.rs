@@ -120,6 +120,10 @@ struct SolveArgs {
     key_rot_tol: f64,
     #[arg(long, default_value_t = 40)]
     max_keys: usize,
+    /// How many of the most important key poses to write into `<stem>.jm`, a script in the
+    /// motion language (pose/at/contact statements) for the LLM to edit.
+    #[arg(long, default_value_t = 12)]
+    script_keys: usize,
     /// Print the report as JSON instead of text.
     #[arg(long)]
     json: bool,
@@ -283,6 +287,21 @@ fn write_outputs(s: &jm_mocap::Solved, a: &SolveArgs, o: &Options, kind: &str, e
     };
     write(&a.out, &ref_doc)?;
     write(&a.out.with_extension("keys.json"), &keys_doc)?;
+    let script = jm_mocap::script::script(&s.motion, &s.contacts, &s.keys, &name, a.script_keys, &format!("{kind} capture via {estimator}"));
+    std::fs::write(a.out.with_extension("jm"), &script.text).map_err(|e| format!("{}: {e}", a.out.with_extension("jm").display()))?;
+    report.json["script"] = serde_json::json!({
+        "file": a.out.with_extension("jm").file_name().map(|n| n.to_string_lossy().into_owned()),
+        "poses": a.script_keys.max(2).min(s.keys.frames.len()),
+        "worst_rotation_not_expressible_deg": (script.worst_lost_deg * 10.0).round() / 10.0,
+        "at_bone": script.worst_lost_bone,
+    });
+    report.text.push_str(&format!(
+        "\nscript: {} poses -> {} (joint values cannot express up to {:.0}deg at {})",
+        a.script_keys.max(2).min(s.keys.frames.len()),
+        a.out.with_extension("jm").file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+        script.worst_lost_deg,
+        if script.worst_lost_bone.is_empty() { "-" } else { script.worst_lost_bone }
+    ));
     write(&a.out.with_extension("report.json"), &report.json)?;
     if a.json {
         println!("{}", serde_json::to_string_pretty(&report.json).unwrap());

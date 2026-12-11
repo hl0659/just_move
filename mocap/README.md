@@ -8,6 +8,7 @@ numeric report so an LLM can see what it got and edit it instead of treating it 
 ```
 video ──extract_landmarks.py──▶ landmarks.json ──jm-mocap (Rust)──▶ name.json         jm.ref/1
         (MediaPipe, Python)      33 points/frame                     name.keys.json    sparse key poses
+                                                                     name.jm           top key poses as a script
                                                                      name.report.json  numbers + warnings
 ```
 
@@ -93,9 +94,22 @@ One person, whole body in frame including the feet, camera still and roughly lev
   reference keys" route: the LLM reads a dozen timed poses and re-authors or exaggerates them in the
   language, instead of layering the raw capture.
 
+## Key poses as a script
+
+`name.jm` holds the most important key poses (12 by default, `--script-keys N`) as a script in the
+core's language: one `pose` per key with root offset and joint values, `at` lines with linear
+eases, and the detected `contact` intervals. `jm compile --script name.jm --rig rig.json` accepts
+it as is. This is the editable route: rename poses, drop keys, push values, change eases. The other
+route keeps every frame: `ref name from "name.json"` then `layer name 0s..3s contacts`.
+
+Checked by hand against the core (commit c39fdba, `rig_xbot`): both routes compile, planted feet do
+not slide, and the script lands within 4 to 7 cm of the layered capture at the frames compared.
+Expect to clean it up: captured twist values are noisy and the core's report will list joints
+outside a normal range (15 on the 3 s tennis serve). See SHORTCUTS.md V29 to V32.
+
 ## Tests
 
-`cargo test` (16 tests) builds known motions, turns them into the landmarks an estimator would
+`cargo test` (15 tests) builds known motions, turns them into the landmarks an estimator would
 report, and checks the solver against the truth: rotations round-trip exactly on 200 random poses;
 root travel is recovered; a noisy walk gets contacts and feet that stop sliding; a camera pitched
 12 degrees is levelled; the result is the same from any camera side; a stretch of front/back

@@ -10,6 +10,7 @@ pub mod export;
 pub mod filter;
 pub mod keys;
 pub mod landmarks;
+pub mod script;
 pub mod skeleton;
 pub mod solve;
 pub mod synth;
