@@ -139,17 +139,17 @@ pub fn call(tool: &str, a: &Value) -> Result<String, String> {
                 "export" => { let out = s(a, "out")?; wr(Path::new(out), &sv.export(&c).to_string())?; Ok(format!("wrote {out}: {} frames", c.frames.len())) }
                 "svg" => { let out = s(a, "out")?; let fr = parse_times(a, &c)?; wr(Path::new(out), &crate::svg::sheet(&sv, &c, &fr))?; Ok(format!("wrote {out}: frames {:?}, front and side views", fr)) }
                 "host_apply" => {
-                    let mut p = json!({"clip": sv.export(&c), "action": a["action"].as_str().unwrap_or(&c.name), "start_frame": a["start_frame"].as_i64().unwrap_or(1), "replace": true});
+                    let mut p = json!({"clip": sv.export(&c), "action": a["action"].as_str().unwrap_or(&c.name), "start_frame": a["start_frame"].as_i64().or(a["start_frame"].as_str().and_then(|x| x.parse().ok())).unwrap_or(1), "replace": true});
                     if let Some(arm) = a["armature"].as_str() { p["armature"] = json!(arm); }
                     let r = bridge("clip.apply", p)?;
                     let err = r["verify_max_error_m"].as_f64();
                     Ok(format!("applied: {r}{}", match err { Some(e) if e > 0.001 => format!("\nWARNING: Blender disagrees with the core by {e:.4} m; the rig description or mapping is off"), None => "\nwarn: bridge did not report verify_max_error_m".into(), _ => String::new() }))
                 }
                 _ => {
-                    let start = a["start_frame"].as_i64().unwrap_or(1);
+                    let start = a["start_frame"].as_i64().or(a["start_frame"].as_str().and_then(|x| x.parse().ok())).unwrap_or(1);
                     let frames: Vec<i64> = parse_times(a, &c)?.into_iter().map(|f| f as i64 + start).collect();
                     let views: Vec<&str> = a["views"].as_str().unwrap_or("front,side,three_quarter").split(',').collect();
-                    let mut p = json!({"frames": frames, "views": views, "size": a["size"].as_i64().unwrap_or(512)});
+                    let mut p = json!({"frames": frames, "views": views, "size": a["size"].as_i64().or(a["size"].as_str().and_then(|x| x.parse().ok())).unwrap_or(512)});
                     if let Some(arm) = a["armature"].as_str() { p["armature"] = json!(arm); }
                     Ok(bridge("render.views", p)?.to_string())
                 }

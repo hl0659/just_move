@@ -74,6 +74,12 @@ impl Solver {
                 if dir.length() < 0.5 { DQuat::IDENTITY } else { DQuat::from_rotation_arc(dir, t) }
             } else { driven[d].parent.map_or(DQuat::IDENTITY, |p| driven[p].n) };
             driven[d].n = n;
+            if matches!(kind, Kind::Finger(..) | Kind::Thumb(_)) {
+                // Finger joints are hinges: keep curl and spread axes square to the bone's own
+                // length, so neither asks the joint to twist (Rigify finger bases cannot).
+                let a = (n * rig.dir(b)).normalize_or_zero();
+                if a.length() > 0.5 { for ax in driven[d].axes.iter_mut() { let p = ax.1 - a * ax.1.dot(a); if p.length() > 0.2 { ax.1 = p.normalize(); } } }
+            }
             if kind == Kind::Chain {
                 // Chain axes follow the bone's own direction, so "bend" and "side" mean the same
                 // thing on a tail, an ear, a wing or a leg. See docs/LANGUAGE.md.
