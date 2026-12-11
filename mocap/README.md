@@ -105,11 +105,11 @@ route keeps every frame: `ref name from "name.json"` then `layer name 0s..3s con
 Checked by hand against the core (commit c39fdba, `rig_xbot`): both routes compile, planted feet do
 not slide, and the script lands within 4 to 7 cm of the layered capture at the frames compared.
 Expect to clean it up: captured twist values are noisy and the core's report will list joints
-outside a normal range (15 on the 3 s tennis serve). See SHORTCUTS.md V29 to V32.
+outside a normal range (14 on the 3 s tennis serve). See SHORTCUTS.md V29 to V32.
 
 ## Tests
 
-`cargo test` (15 tests) builds known motions, turns them into the landmarks an estimator would
+`cargo test` (16 tests) builds known motions, turns them into the landmarks an estimator would
 report, and checks the solver against the truth: rotations round-trip exactly on 200 random poses;
 root travel is recovered; a noisy walk gets contacts and feet that stop sliding; a camera pitched
 12 degrees is levelled; the result is the same from any camera side; a stretch of front/back

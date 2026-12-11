@@ -309,6 +309,38 @@ pub fn despike(global: &mut [[DQuat; BONE_COUNT]], max_run: usize, min_jump_deg:
     repaired
 }
 
+/// Glitch repair for the first and last frames of a clip, where [`despike`]
+/// has no second neighbour to compare with: if a bone turns faster than
+/// `max_step_deg` per frame within `max_run` frames of an edge, the frames
+/// from that step out to the edge hold the last trusted rotation. Returns the
+/// number of bone-frames replaced.
+pub fn despike_edges(global: &mut [[DQuat; BONE_COUNT]], max_run: usize, max_step_deg: f64) -> usize {
+    let n = global.len();
+    if n < 2 * max_run + 2 {
+        return 0;
+    }
+    let mut repaired = 0;
+    for b in 0..BONE_COUNT {
+        // Tail: the earliest too-fast step among the last `max_run` steps.
+        if let Some(k) = (n - max_run..n).find(|&k| global[k - 1][b].angle_between(global[k][b]).to_degrees() > max_step_deg) {
+            let hold = global[k - 1][b];
+            for f in k..n {
+                global[f][b] = hold;
+            }
+            repaired += n - k;
+        }
+        // Head: the latest too-fast step among the first `max_run` steps.
+        if let Some(k) = (1..=max_run).rev().find(|&k| global[k - 1][b].angle_between(global[k][b]).to_degrees() > max_step_deg) {
+            let hold = global[k][b];
+            for f in 0..k {
+                global[f][b] = hold;
+            }
+            repaired += k;
+        }
+    }
+    repaired
+}
+
 /// Zero-phase low-pass on rotations (component-wise on sign-continuous
 /// quaternions, then renormalised).
 pub fn smooth_rotations(global: &mut [[DQuat; BONE_COUNT]], fps: f64, cutoff_hz: f64) {
@@ -355,6 +387,26 @@ mod tests {
             for b in 0..BONE_COUNT {
                 let err = track[f][b].angle_between(truth(f)).to_degrees();
                 assert!(err < 1.0, "frame {f} bone {b}: {err} deg");
+            }
+        }
+    }
+
+    #[test]
+    fn edge_glitches_are_held_and_fast_real_edges_are_kept() {
+        let n = 30;
+        // 20 deg per frame (600 deg/s at 30 fps) is fast but real: it must survive at both ends.
+        let truth = |f: usize| DQuat::from_rotation_y((20.0 * f as f64).to_radians());
+        let mut track: Vec<[DQuat; BONE_COUNT]> = (0..n).map(|f| [truth(f); BONE_COUNT]).collect();
+        track[n - 1][5] = truth(n - 1) * DQuat::from_rotation_z(110f64.to_radians());
+        track[0][7] = truth(0) * DQuat::from_rotation_x(90f64.to_radians());
+        track[1][7] = truth(1) * DQuat::from_rotation_x(90f64.to_radians());
+        let repaired = despike_edges(&mut track, 3, 1500.0 / 30.0);
+        assert_eq!(repaired, 3);
+        assert!(track[n - 1][5].angle_between(truth(n - 2)) < 1e-6);
+        assert!(track[0][7].angle_between(truth(2)) < 1e-6 && track[1][7].angle_between(truth(2)) < 1e-6);
+        for f in 0..n {
+            for b in (0..BONE_COUNT).filter(|b| *b != 5 && *b != 7) {
+                assert!(track[f][b].angle_between(truth(f)) < 1e-6);
             }
         }
     }

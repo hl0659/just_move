@@ -107,7 +107,8 @@ pub fn run(doc: &LandmarkDoc, o: &Options) -> Result<Solved, String> {
     solve::smooth_vec3(&mut root, o.fps, [o.root_cutoff_hz, o.root_cutoff_hz, o.depth_cutoff_hz]);
 
     let mut global = solve::solve_rotations(&track);
-    let despiked_bone_frames = if o.despike { solve::despike(&mut global, 3, 25.0) } else { 0 };
+    // Edges: no second neighbour, so only steps faster than 1500 deg/s count as glitches there.
+    let despiked_bone_frames = if o.despike { solve::despike(&mut global, 3, 25.0) + solve::despike_edges(&mut global, 3, 1500.0 / o.fps) } else { 0 };
     solve::smooth_rotations(&mut global, o.fps, o.cutoff_hz);
     let skeleton = solve::measure_skeleton(&track, &global);
 
