@@ -31,6 +31,17 @@ def check(cond, msg):
         FAILS.append(msg)
 
 
+def _fcurves(act):
+    if hasattr(act, "layers") and len(act.layers):
+        out = []
+        for layer in act.layers:
+            for strip in layer.strips:
+                for bag in strip.channelbags:
+                    out += list(bag.fcurves)
+        return out
+    return list(act.fcurves)
+
+
 def action_state(arm):
     ob = bpy.data.objects[arm]
     act = ob.animation_data.action if ob.animation_data else None
@@ -56,10 +67,19 @@ def test_rig(key):
     kw = {}
     if key == "rigify":
         # ask only for what a Rigify rig can do: its second neck segment has no
-        # control, and finger joints only bend (see SHORTCUTS.md B-rows)
-        kw = dict(exclude=("DEF-spine.005",), bend_only=("f_", "thumb"))
+        # control, and fingers, knees and elbows only bend (see SHORTCUTS.md B-rows)
+        kw = dict(exclude=("DEF-spine.005",), bend_only=("f_", "thumb", "shin", "forearm"))
     clip = synth.make_clip(rig, frames=24, name=f"synth_{key}", **kw)
+    if key == "rigify":
+        # mark the feet as contacts so the legs go through IK controls
+        clip["contacts"] = [{"effector": f"foot.{s}", "bone": f"DEF-foot.{s}", "start": 0, "end": 23} for s in "LR"]
     res = call("clip.apply", clip=clip, armature=arm, start_frame=1)
+    if key == "rigify":
+        ob = bpy.data.objects[arm]
+        paths = {fc.data_path for fc in _fcurves(ob.animation_data.action)}
+        check(any('"foot_ik.L"' in p and p.endswith("location") for p in paths), "Rigify legs keyed on IK foot controls")
+        check(any('"upper_arm_fk.L"' in p for p in paths), "Rigify arms keyed on FK controls")
+        check(not any('"DEF-' in p or '"ORG-' in p or '"MCH-' in p for p in paths), "no keys on deform or mechanism bones")
     print("  apply:", json.dumps({k: res[k] for k in res if k not in ("notes", "props_set")})[:900], flush=True)
     for n in res.get("notes", []):
         print("  note:", n)
@@ -85,6 +105,13 @@ def test_rig(key):
     img = r["images"][0]
     check(img["view"] == "sheet" and os.path.getsize(img["path"]) > 5000, f"render.views sheet in {r['seconds']} s ({r['engine']})")
     summary.update(render_seconds=r["seconds"], sheet=os.path.relpath(img["path"], HERE))
+    from justmove_bridge import render as _render
+    import numpy as np
+    px = _render._read_png(img["path"])
+    tile = img["tile"]
+    top, second = px[-tile:, :tile], px[-(2 * tile + 4):-(tile + 4), :tile]
+    diff = float(np.abs(top - second).mean())
+    check(diff > 0.002, f"sheet rows show different frames (mean pixel difference {diff:.4f})")
     check("JM_preview_tmp" not in bpy.data.scenes and not [o for o in bpy.data.objects if o.name.startswith("JM_preview")],
           "render left nothing behind in the file")
 

@@ -26,7 +26,23 @@ MAX_ITERS = 8
 
 
 # ------------------------------------------------------------- rigify ------
-def rigify_controls(arm, bones):
+RIGIFY_LIMBS = {
+    # end bone stem: (upper, lower, end, ik control, ik base control, toe ik control)
+    "foot": ("thigh", "shin", "foot", "foot_ik", "thigh_ik", "toe_ik"),
+    "hand": ("upper_arm", "forearm", "hand", "hand_ik", "upper_arm_ik", None),
+}
+
+
+def rigify_limb_of(bone):
+    """('foot'|'hand', side) when `bone` is the DEF end bone of a Rigify limb"""
+    for stem in RIGIFY_LIMBS:
+        for side in ("L", "R"):
+            if bone == f"DEF-{stem}.{side}":
+                return stem, side
+    return None
+
+
+def rigify_controls(arm, bones, ik_limbs=()):
     """Naming-convention lookup for generated Rigify rigs.
     Returns ({deform bone: {"control", "measure", "pos_control"}}, props, notes)."""
     pb = arm.pose.bones
@@ -65,19 +81,43 @@ def rigify_controls(arm, bones):
         if base == "spine" and "torso" in pb:
             e["pos_control"] = "torso"
         table[b] = e
+    ik_parents = set()
+    used_ik = []
+    for stem, side in ik_limbs:
+        up, low, end, ikc, ikbase, toeik = RIGIFY_LIMBS[stem]
+        names = [f"DEF-{x}.{side}" for x in (up, low, end)]
+        ctrl, base, parent = f"{ikc}.{side}", f"{ikbase}.{side}", f"{up}_parent.{side}"
+        if not all(n in table for n in names) or ctrl not in pb or base not in pb or parent not in pb:
+            notes.append(f"IK asked for {stem}.{side} but the clip or rig lacks the needed bones; FK used")
+            continue
+        # the IK control itself is placed exactly from the target; the solver
+        # only has to find the knee/elbow swivel on the base control
+        dofs = [(base, 'r')]
+        for n in names:
+            table[n] = {"control": base, "measure": table[n]["measure"], "block": f"ik_{stem}.{side}",
+                        "dofs": dofs}
+        table[names[2]].update(match_pos=True, seed_control=ctrl)
+        toe = f"DEF-toe.{side}"
+        if toeik and toe in table and f"{toeik}.{side}" in pb:
+            table[toe] = dict(table[toe], control=f"{toeik}.{side}")
+        ik_parents.add(parent)
+        used_ik.append(f"{stem}.{side}")
+    n_fk = 0
     for p in pb:
         if "IK_FK" in p.keys():
-            props.append({"bone": p.name, "prop": "IK_FK", "value": 1.0})
+            val = 0.0 if p.name in ik_parents else 1.0
+            n_fk += val == 1.0
+            props.append({"bone": p.name, "prop": "IK_FK", "value": val})
     if props:
-        notes.append("Rigify limbs switched to FK (IK_FK=1, keyed on the first frame); "
-                     "FK controls keyed, IK controls not keyed")
+        notes.append(f"Rigify IK/FK switches keyed on the first frame: IK controls keyed for {used_ik or 'no limbs'}, "
+                     f"FK controls for the other {n_fk} limbs")
     return table, props, notes
 
 
-def resolve_controls(arm, bones, overrides=None):
+def resolve_controls(arm, bones, overrides=None, ik_limbs=()):
     table, props, notes = {}, [], []
     if "rig_id" in arm.data:
-        table, props, notes = rigify_controls(arm, bones)
+        table, props, notes = rigify_controls(arm, bones, ik_limbs)
     for k, v in (overrides or {}).items():
         if isinstance(v, str):
             v = {"control": v}
@@ -259,16 +299,24 @@ def _solve_block(arm, view_layer, bones, table, pose, pos_bones, cache):
     pbs = arm.pose.bones
     dofs = []      # (control name, kind 'r'|'t', axis)
     seen = set()
+
+    def add(c, kind):
+        if (c, kind) not in seen:
+            seen.add((c, kind))
+            dofs.extend((c, kind, k) for k in range(3))
+    match_pos = set()
     for b in bones:
         e = table[b]
-        if e["control"] not in seen:
-            seen.add(e["control"])
-            dofs += [(e["control"], 'r', k) for k in range(3)]
+        if e.get("dofs"):
+            for c, kind in e["dofs"]:
+                add(c, kind)
+        else:
+            add(e["control"], 'r')
         if b in pos_bones:
-            pc = e.get("pos_control", e["control"])
-            if (pc, 't') not in seen:
-                seen.add((pc, 't'))
-                dofs += [(pc, 't', k) for k in range(3)]
+            add(e.get("pos_control", e["control"]), 't')
+        if b in pos_bones or e.get("match_pos"):
+            match_pos.add(b)
+    pos_bones = match_pos
     key = tuple(bones)
     updates = 0
 
@@ -323,7 +371,19 @@ def _solve_block(arm, view_layer, bones, table, pose, pos_bones, cache):
         view_layer.update(); updates += 1
         return np.array(cols).T
 
-    J = cache.get(key)
+    # IK-style blocks: put the IK control where the end bone should be (exact,
+    # from the rest offset between control and bone), then only the swivel is left
+    seeded = False
+    for b in bones:
+        e = table[b]
+        if e.get("seed_control"):
+            if not seeded:
+                view_layer.update(); updates += 1
+            ctrl = pbs[e["seed_control"]]
+            meas_rest = arm.data.bones[e["measure"]].matrix_local
+            ctrl.matrix = pose[b] @ meas_rest.inverted() @ ctrl.bone.matrix_local
+            seeded = True
+    J = None if seeded else cache.get(key)   # IK is too nonlinear to reuse an old probe
     if J is None:
         J = cache[key] = probe()
     view_layer.update(); updates += 1
@@ -331,10 +391,17 @@ def _solve_block(arm, view_layer, bones, table, pose, pos_bones, cache):
     last = float(np.abs(e).max())
     reprobed = False
     it = 0
+    import os
+    dbg = os.environ.get("JM_DEBUG_BLOCK")
     while last > ROT_TOL * 2 and it < 12:
         it += 1
-        lam = 1e-6
+        if dbg:
+            print("BLOCK", bones[0], "it", it, "err", round(last, 4), flush=True)
+        lam = 1e-4
         dx = np.linalg.solve(J.T @ J + lam * np.eye(J.shape[1]), J.T @ e)
+        big = float(np.abs(dx).max())
+        if big > 0.6:
+            dx *= 0.6 / big
         by_ctrl = {}
         for d, v in zip(dofs, dx):
             by_ctrl.setdefault(d[0], []).append((d, float(v)))
@@ -353,7 +420,7 @@ def _solve_block(arm, view_layer, bones, table, pose, pos_bones, cache):
         view_layer.update(); updates += 1
         e = errors()
         now = float(np.abs(e).max())
-        if now > last * 0.7 and not reprobed:
+        if now > last * 0.7 and (not reprobed or (seeded and it < 6)):
             J = cache[key] = probe()
             reprobed = True
             e = errors()
@@ -365,6 +432,8 @@ def _solve_block(arm, view_layer, bones, table, pose, pos_bones, cache):
 
 
 def _apply_controls(arm, tracks, n, f0, scale, table, props, notes, act_name, replace):
+    arm.animation_data.action = None
+    _reset_pose(arm)
     view_layer = bpy.context.view_layer
     desc = rigmod.described_bones(arm)
     names = {b.name for b in desc}
@@ -443,6 +512,15 @@ def _apply_controls(arm, tracks, n, f0, scale, table, props, notes, act_name, re
         e = table[t["bone"]]
         if e["control"] is None:
             continue
+        for c, kind in e.get("dofs") or []:
+            if c not in controls:
+                controls.append(c)
+            if kind == 't':
+                loc_controls.add(c)
+        if e.get("seed_control"):
+            if e["seed_control"] not in controls:
+                controls.append(e["seed_control"])
+            loc_controls.add(e["seed_control"])
         if e["control"] not in controls:
             controls.append(e["control"])
         if t["bone"] in pos_bones:
@@ -454,7 +532,7 @@ def _apply_controls(arm, tracks, n, f0, scale, table, props, notes, act_name, re
     stores = {c: {} for c in controls}
     err_rot = {b: 0.0 for b in tmap}
     err_rot_f = {b: None for b in tmap}
-    err_pos = {b: 0.0 for b in pos_bones}
+    err_pos = {b: 0.0 for b in tmap if b in pos_bones or table[b].get("match_pos")}
     iters_used = 0
     updates = 0
     jac_cache = {}
@@ -508,7 +586,7 @@ def _apply_controls(arm, tracks, n, f0, scale, table, props, notes, act_name, re
             a = math.degrees(a)
             if a > err_rot[b]:
                 err_rot[b], err_rot_f[b] = a, f0 + i
-            if b in pos_bones:
+            if b in err_pos:
                 d = (pose[b].translation - meas.matrix.translation).length * scale
                 err_pos[b] = max(err_pos[b], d)
         for c in controls:
@@ -558,7 +636,7 @@ def _apply_controls(arm, tracks, n, f0, scale, table, props, notes, act_name, re
 
 # ----------------------------------------------------------------- entry ---
 def apply_clip(arm, clip, action=None, start_frame=None, replace=True, controls=None,
-               take_snapshot=True):
+               take_snapshot=True, ik="auto"):
     t0 = time.time()
     if clip.get("format") != "jm.clip/1":
         raise ValueError(f"expected format jm.clip/1, got {clip.get('format')!r}")
@@ -586,7 +664,19 @@ def apply_clip(arm, clip, action=None, start_frame=None, replace=True, controls=
         warnings.append("armature object has non-uniform scale; loc tracks may be off")
 
     names = [t["bone"] for t in tracks]
-    table, props, notes, unresolved = resolve_controls(arm, names, controls)
+    # which limbs get IK controls (control rigs only): "auto" = limbs the clip
+    # marks as in contact, "none", "legs", "arms", "all"
+    ik_limbs = []
+    if "rig_id" in arm.data and ik != "none":
+        contact_bones = {c.get("bone") for c in clip.get("contacts") or []}
+        for b in names:
+            limb = rigify_limb_of(b)
+            if limb is None:
+                continue
+            if (ik == "all" or (ik == "legs" and limb[0] == "foot") or (ik == "arms" and limb[0] == "hand")
+                    or (ik == "auto" and b in contact_bones)):
+                ik_limbs.append(limb)
+    table, props, notes, unresolved = resolve_controls(arm, names, controls, ik_limbs)
     if unresolved:
         warnings.append(f"{len(unresolved)} constrained bones have no known control and were keyed "
                         f"directly; constraints may override the keys: {unresolved[:6]}")
@@ -606,6 +696,18 @@ def apply_clip(arm, clip, action=None, start_frame=None, replace=True, controls=
                      f"(the previous state is in the snapshot)")
     if via_controls:
         nkeys, extra = _apply_controls(arm, tracks, n, f0, scale, table, props, notes, act_name, replace)
+        # an IK limb that could not follow is redone with FK controls, and said so
+        bad_ik = sorted({table[b]["block"][3:] for b in extra["control_follow_over_tolerance"]
+                         if str(table[b].get("block", "")).startswith("ik_")})
+        if bad_ik:
+            keep = [l for l in ik_limbs if f"{l[0]}.{l[1]}" not in bad_ik]
+            worst_ik = {b: e for b, e in extra["control_follow_over_tolerance"].items()
+                        if str(table[b].get("block", "")).startswith("ik_")}
+            table, props, notes2, unresolved = resolve_controls(arm, names, controls, keep)
+            notes[:] = [x for x in notes if not x.startswith("Rigify IK/FK")] + notes2
+            notes.append(f"IK controls could not follow the clip on {bad_ik} (worst {worst_ik}); "
+                         f"those limbs were redone with FK controls")
+            nkeys, extra = _apply_controls(arm, tracks, n, f0, scale, table, props, notes, act_name, True)
         mode = "controls (closed loop)"
     else:
         _new_action(arm, act_name, replace)

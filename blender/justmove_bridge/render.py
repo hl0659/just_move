@@ -243,9 +243,12 @@ def render_views(arm, frames=None, views=None, size=512, sheet=True, engine="aut
 
         tiles = {}
         for f in frames:
+            # both scenes: the preview scene renders, but the pose it sees is the
+            # one the user's scene last evaluated (found the hard way: without
+            # this every row showed the same frame)
+            user_scene.frame_set(f)
             tmp.frame_set(f)
             if stick:
-                user_scene.frame_set(f)
                 old = stick_ob.data
                 new = _stick_mesh(arm, "JM_preview_stick")
                 new.materials.append(clay)

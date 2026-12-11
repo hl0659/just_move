@@ -1,0 +1,101 @@
+{
+ "xbot": {
+  "clip": "feral_roar_xbot.clip.json",
+  "apply": {
+   "action": "JM_feral_roar",
+   "frames": [
+    1,
+    97
+   ],
+   "verify_max_error_m": 6e-06,
+   "verify_worst": {
+    "bone": "mixamorig:RightFoot",
+    "frame": 33,
+    "error_m": 6e-06
+   },
+   "verify_points": 24,
+   "mode": "direct",
+   "rig_family": "plain",
+   "tracks": 50,
+   "keys_written": 4947,
+   "snapshot": 1,
+   "notes": [
+    "67 bones were posed or animated before; all bones were reset to rest first (the previous state is in the snapshot)"
+   ],
+   "warnings": [],
+   "seconds": 0.08
+  },
+  "sheet": "feral_roar_xbot.png",
+  "sheet_rows_frames": [
+   1,
+   15,
+   18,
+   30,
+   43,
+   70,
+   82,
+   97
+  ],
+  "sheet_cols_views": [
+   "front",
+   "side",
+   "three_quarter"
+  ],
+  "render_seconds": 3.78,
+  "render_engine": "CYCLES",
+  "mesh": {
+   "frames": [
+    1,
+    97
+   ],
+   "frames_measured": 97,
+   "floor_z": 0.0,
+   "contact_eps_m": 0.01,
+   "body": {
+    "min_height_m": -0.0032,
+    "floor_penetration_m": 0.0032,
+    "frame": 29
+   },
+   "groups": {
+    "foot.L": {
+     "min_height_m": -0.0032,
+     "floor_penetration_m": 0.0032,
+     "lowest_frame": 29,
+     "contact_runs": [
+      [
+       1,
+       97
+      ]
+     ],
+     "slide_total_m": 0.0001,
+     "slide_max_step": {
+      "m": 0.0,
+      "frame": 97
+     }
+    },
+    "foot.R": {
+     "min_height_m": -0.0032,
+     "floor_penetration_m": 0.0032,
+     "lowest_frame": 3,
+     "contact_runs": [
+      [
+       1,
+       97
+      ]
+     ],
+     "slide_total_m": 0.0001,
+     "slide_max_step": {
+      "m": 0.0,
+      "frame": 97
+     }
+    }
+   },
+   "self_penetration": {},
+   "meshes": [
+    "Beta_Joints",
+    "Beta_Surface"
+   ],
+   "empty_groups": []
+  }
+ }
+}
