@@ -74,7 +74,7 @@ impl P {
     fn expect_word(&mut self, w: &str) -> Result<(), String> { if self.eat_word(w) { Ok(()) } else { Err(format!("expected '{w}', found {}", show(self.peek()))) } }
     fn num(&mut self, what: &str) -> Result<f64, String> {
         let w = self.word(what)?;
-        w.parse::<f64>().map_err(|_| format!("expected a number for {what}, found '{w}'"))
+        w.parse::<f64>().ok().filter(|v| v.is_finite()).ok_or(format!("expected a number for {what}, found '{w}'"))
     }
     fn len(&mut self, what: &str) -> Result<Len, String> { let w = self.word(what)?; parse_len(&w).ok_or(format!("expected a number for {what}, found '{w}'")) }
     fn time(&mut self) -> Result<Time, String> { let w = self.word("a time like 0.5s or 12f")?; parse_time(&w) }
@@ -241,13 +241,17 @@ fn show(t: Option<&Tok>) -> String {
 
 pub fn parse_time(w: &str) -> Result<Time, String> {
     let e = || format!("expected a time like 0.5s or 12f, found '{w}'");
-    if let Some(n) = w.strip_suffix('s') { n.parse().map(Time::Sec).map_err(|_| e()) }
-    else if let Some(n) = w.strip_suffix('f') { n.parse().map(Time::Frame).map_err(|_| e()) }
+    // "nan", "inf" and friends parse as f64 but would poison every later compile (NaN keys
+    // cannot be sorted), so only finite numbers are times.
+    let num = |n: &str| n.parse::<f64>().ok().filter(|v| v.is_finite()).ok_or_else(e);
+    if let Some(n) = w.strip_suffix('s') { num(n).map(Time::Sec) }
+    else if let Some(n) = w.strip_suffix('f') { num(n).map(Time::Frame) }
     else { Err(e()) }
 }
 
 fn parse_len(w: &str) -> Option<Len> {
-    if let Some(n) = w.strip_suffix('m') { n.parse().ok().map(|v| Len { v, meters: true }) } else { w.parse().ok().map(|v| Len { v, meters: false }) }
+    let num = |n: &str| n.parse::<f64>().ok().filter(|v| v.is_finite());
+    if let Some(n) = w.strip_suffix('m') { num(n).map(|v| Len { v, meters: true }) } else { num(w).map(|v| Len { v, meters: false }) }
 }
 
 /// Parse a whole script (or a fragment of one or more statements) into statements with their

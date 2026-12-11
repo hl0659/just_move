@@ -964,7 +964,8 @@ impl Solver {
                 rots.push(q);
                 if Some(d.bone) == hips {
                     let pwl = b.parent.map_or(DQuat::IDENTITY, |p| fr.w[p]);
-                    let l = b.rest.inverse() * (pwl.inverse() * fr.root_off);
+                    // back to the host's own units (the core works in metres)
+                    let l = b.rest.inverse() * (pwl.inverse() * fr.root_off) / self.rig.unit;
                     if l.length() > 1e-9 { any = true; }
                     locs.push(serde_json::json!([r6(l.x), r6(l.y), r6(l.z)]));
                 }
@@ -985,12 +986,13 @@ impl Solver {
         vb.sort(); vb.dedup();
         for b in vb {
             {
-                heads.insert(self.rig.bones[b].name.clone(), vf.iter().map(|&f| { let p = self.to_file(c.frames[f].heads[b]); serde_json::json!([r6(p.x), r6(p.y), r6(p.z)]) }).collect());
+                heads.insert(self.rig.bones[b].name.clone(), vf.iter().map(|&f| { let p = self.to_file(c.frames[f].heads[b]) / self.rig.unit; serde_json::json!([r6(p.x), r6(p.y), r6(p.z)]) }).collect());
             }
         }
         serde_json::json!({
             "format": "jm.clip/1", "name": c.name, "fps": c.fps, "frame_count": n,
             "rig_name": self.rig.name, "rig_fingerprint": self.rig.fingerprint,
+            "unit_m": self.rig.unit,
             "tracks": tracks,
             "contacts": c.contacts.iter().map(|k| serde_json::json!({"effector": k.effector, "bone": k.bone, "start": k.start, "end": k.end})).collect::<Vec<_>>(),
             "markers": c.markers.iter().map(|(f, n)| serde_json::json!({"frame": f, "name": n})).collect::<Vec<_>>(),

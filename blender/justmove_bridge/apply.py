@@ -218,8 +218,9 @@ def _finish_scene(clip, f0, n):
     sc.frame_set(f0)
 
 
-def _verify(arm, clip, f0):
-    """Read back the heads the core predicted. Returns (max_err_m, worst, n)."""
+def _verify(arm, clip, f0, unit=1.0):
+    """Read back the heads the core predicted. Returns (max_err_m, worst, n). Points are in
+    scene units; `unit` (metres per unit, from the clip) turns the error into metres."""
     ver = clip.get("verify") or {}
     frames = ver.get("frames") or []
     heads = ver.get("heads") or {}
@@ -235,7 +236,7 @@ def _verify(arm, clip, f0):
             pb = arm.pose.bones.get(b)
             if pb is None or i >= len(pts):
                 continue
-            d = ((mw @ pb.head) - Vector(pts[i])).length
+            d = ((mw @ pb.head) - Vector(pts[i])).length * unit
             count += 1
             if d >= worst["error_m"]:
                 worst = {"bone": b, "frame": f0 + int(f), "error_m": round(d, 6)}
@@ -497,7 +498,7 @@ def _solve_block(arm, view_layer, bones, table, pose, pos_bones, cache):
     return it, updates
 
 
-def _apply_controls(arm, tracks, n, f0, scale, table, props, notes, act_name, replace):
+def _apply_controls(arm, tracks, n, f0, scale, table, props, notes, act_name, replace, unit=1.0):
     arm.animation_data.action = None
     _reset_pose(arm)
     view_layer = bpy.context.view_layer
@@ -655,7 +656,7 @@ def _apply_controls(arm, tracks, n, f0, scale, table, props, notes, act_name, re
             a = math.degrees(a)
             if a > err_rot[b]:
                 err_rot[b], err_rot_f[b] = a, f0 + i
-            d = (pose[b].translation - meas.matrix.translation).length * scale
+            d = (pose[b].translation - meas.matrix.translation).length * scale * unit
             err_head[b] = max(err_head[b], d)
             if b in err_pos:
                 err_pos[b] = max(err_pos[b], d)
@@ -745,6 +746,8 @@ def apply_clip(arm, clip, action=None, start_frame=None, replace=True, controls=
     scale, nonuniform = rigmod.uniform_scale(arm)
     if nonuniform:
         warnings.append("armature object has non-uniform scale; loc tracks may be off")
+    # metres per scene unit as the core used it (clip v1.3); older clips are metre rigs
+    unit = float(clip.get("unit_m") or 1.0)
 
     names = [t["bone"] for t in tracks]
     # which limbs get IK controls (Rigify only, experimental, see SHORTCUTS.md B4):
@@ -779,7 +782,7 @@ def apply_clip(arm, clip, action=None, start_frame=None, replace=True, controls=
         notes.append(f"{was_posed} bones were posed or animated before; all bones were reset to rest first "
                      f"(the previous state is in the snapshot)")
     if via_controls:
-        nkeys, extra = _apply_controls(arm, tracks, n, f0, scale, table, props, notes, act_name, replace)
+        nkeys, extra = _apply_controls(arm, tracks, n, f0, scale, table, props, notes, act_name, replace, unit)
         # an IK limb that could not follow is redone with FK controls, and said so
         bad_ik = sorted({table[b]["block"][3:] for b in extra["control_follow_over_tolerance"]
                          if str(table[b].get("block", "")).startswith("ik_")})
@@ -791,7 +794,7 @@ def apply_clip(arm, clip, action=None, start_frame=None, replace=True, controls=
             notes[:] = [x for x in notes if not x.startswith("Rigify IK/FK")] + notes2
             notes.append(f"IK controls could not follow the clip on {bad_ik} (worst {worst_ik}); "
                          f"those limbs were redone with FK controls")
-            nkeys, extra = _apply_controls(arm, tracks, n, f0, scale, table, props, notes, act_name, True)
+            nkeys, extra = _apply_controls(arm, tracks, n, f0, scale, table, props, notes, act_name, True, unit)
         mode = "controls (closed loop)"
     else:
         _new_action(arm, act_name, replace)
@@ -800,7 +803,7 @@ def apply_clip(arm, clip, action=None, start_frame=None, replace=True, controls=
             notes.append(f"{len(changed)} bones switched to quaternion rotation mode")
         mode = "direct"
     _finish_scene(clip, f0, n)
-    vmax, vworst, vcount = _verify(arm, clip, f0)
+    vmax, vworst, vcount = _verify(arm, clip, f0, unit)
     if vcount == 0:
         warnings.append("clip had no verify block; nothing was checked against the core's prediction")
     result = {
@@ -810,6 +813,7 @@ def apply_clip(arm, clip, action=None, start_frame=None, replace=True, controls=
         # extras beyond the contract
         "verify_worst": vworst,
         "verify_points": vcount,
+        "unit_m": unit,
         "mode": mode,
         "rig_family": rigmod.family(arm),
         "tracks": len(tracks),

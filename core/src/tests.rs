@@ -188,6 +188,10 @@ fn language_round_trips_and_rejects_nonsense() {
     assert!(lang::parse("wiggle head 3").is_err());
     assert!(lang::parse("at 0.5 roar").is_err());
     assert!(lang::parse("pose x { head }").is_err());
+    // non-finite numbers used to parse, get committed, and then panic every later compile
+    for src in ["at nans { head bend 10 }", "at 0.5s { head bend inf }", "contact foot.L 0.5s..infs", "clip x fps NaN", "step foot.L 0s..1s by (0 nanm) lift 0.1"] {
+        assert!(lang::parse(src).is_err(), "accepted non-finite number: {src}");
+    }
     let q = lang::parse("at 0s { bone:\"head 1\" bend 10 }").unwrap();
     assert_eq!(lang::parse(&q[0].1).unwrap()[0].0, q[0].0);
     let s = solver("demo_mixamo");
@@ -517,4 +521,48 @@ fn a_jaw_under_the_head_is_its_own_chain() {
     let holder = prof.chains.iter().find(|(_, v)| v.iter().any(|b| b == "mandible")).map(|(k, v)| (k.clone(), v.clone())).unwrap();
     assert_eq!(holder.1, vec!["mandible".to_string()], "mandible ended up inside chain {} = {:?}", holder.0, holder.1);
     assert!(prof.chains.values().any(|v| v.contains(&"throat_01".to_string()) && v.contains(&"skull".to_string())), "the throat chain should still reach the skull: {:?}", prof.chains);
+}
+
+/// A rig authored in centimetres (Unreal, many FBX exports, Hayden's troll and goblin) must give
+/// the same motion and the same metre figures as the same rig in metres, and the clip must come
+/// back in the host's own units.
+#[test]
+fn centimetre_rig_reports_in_metres_and_exports_in_its_own_units() {
+    let p = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/rigs/rig_xbot.json");
+    let mut j: rig::RigJson = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+    let m_rig = rig::Rig::from_json(&j).unwrap();
+    for b in j.bones.iter_mut() { for k in 0..3 { b.head[k] *= 100.0; b.tail[k] *= 100.0; } }
+    j.ground_z = j.ground_z.map(|g| g * 100.0);
+    let src = example("feral_roar.jm");
+    let run = |r: rig::Rig| { let prof = rig::auto_map(&r); let s = Solver::new(r, &prof).unwrap(); let c = build(&s, &src); (checks::analyse(&s, &c, None, "t"), s.export(&c), prof) };
+    let (rm, cm_clip_m, _) = run(m_rig);
+    for (label, jj) in [("guessed", j.clone()), ("stated", rig::RigJson { unit_m: Some(0.01), ..j.clone() })] {
+        let r = rig::Rig::from_json(&jj).unwrap();
+        assert!((r.unit - 0.01).abs() < 1e-12, "{label}: unit {}", r.unit);
+        assert!(r.height > 1.0 && r.height < 3.0, "{label}: height {} should be in metres", r.height);
+        let (rc, clip, prof) = run(r);
+        if label == "guessed" { assert!(prof.warnings.iter().any(|w| w.contains("centimetres")), "{label}: no unit warning: {:?}", prof.warnings); }
+        else { assert!(!prof.warnings.iter().any(|w| w.contains("centimetres")), "{label}: stated unit still warned"); }
+        // every metre figure in the report matches the metre rig
+        for (a, b) in rc["checks"]["foot_slide_m"].as_array().unwrap().iter().zip(rm["checks"]["foot_slide_m"].as_array().unwrap()) {
+            assert!((a["max"].as_f64().unwrap() - b["max"].as_f64().unwrap()).abs() < 1e-3, "{label}: slide {a} vs {b}");
+        }
+        assert_eq!(rc["checks"]["contact_gaps"], rm["checks"]["contact_gaps"], "{label}: contact gaps differ");
+        assert_eq!(rc["checks"]["self_hits"].as_array().unwrap().len(), rm["checks"]["self_hits"].as_array().unwrap().len(), "{label}: self hits differ");
+        // the clip goes back in centimetres: rotations equal, root location and verify points x100
+        assert_eq!(clip["unit_m"].as_f64(), Some(0.01));
+        let tm = cm_clip_m["tracks"].as_array().unwrap();
+        for (a, b) in clip["tracks"].as_array().unwrap().iter().zip(tm) {
+            assert_eq!(a["rot"], b["rot"], "{label}: rotations differ on {}", a["bone"]);
+            if let (Some(la), Some(lb)) = (a["loc"].as_array(), b["loc"].as_array()) {
+                for (x, y) in la.iter().zip(lb) { for k in 0..3 { assert!((x[k].as_f64().unwrap() - 100.0 * y[k].as_f64().unwrap()).abs() < 1e-3, "{label}: loc {x} vs {y}"); } }
+            }
+        }
+        for (bone, pts) in clip["verify"]["heads"].as_object().unwrap() {
+            let pm = &cm_clip_m["verify"]["heads"][bone];
+            for (x, y) in pts.as_array().unwrap().iter().zip(pm.as_array().unwrap()) { for k in 0..3 { assert!((x[k].as_f64().unwrap() - 100.0 * y[k].as_f64().unwrap()).abs() < 1e-3, "{label}: verify {bone} {x} vs {y}"); } }
+        }
+    }
+    // a metre rig is left alone
+    assert_eq!(rig::Rig::from_json(&serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap()).unwrap().unit, 1.0);
 }
