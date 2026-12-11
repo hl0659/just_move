@@ -225,6 +225,7 @@ pub fn call(tool: &str, a: &Value) -> Result<String, String> {
             let r = checks::analyse(&sv, &c, None, "compile");
             Ok(if as_json { r.to_string() } else { checks::text(&r) })
         }
+        "critique" => critique(&dir, a).map(|(t, _)| t),
         "host_ping" => Ok(bridge("ping", json!({}))?.to_string()),
         "host_scene" => Ok(bridge("scene.info", json!({}))?.to_string()),
         "host_rig" => {
@@ -237,8 +238,71 @@ pub fn call(tool: &str, a: &Value) -> Result<String, String> {
     }
 }
 
+fn truthy(v: &Value) -> bool { v == &json!(true) || v.as_str().is_some_and(|x| matches!(x, "true" | "1" | "yes")) }
+
+/// The critic pass (see critic.rs). Returns the text for the author and, when the package was
+/// built, the image files in it (the MCP server can return them inline).
+pub fn critique(dir: &Path, a: &Value) -> Result<(String, Vec<PathBuf>), String> {
+    let sv = solver(dir)?;
+    let lines = lines(dir);
+    let c = build(&sv, &lines)?;
+    let hash = crate::critic::script_hash(&lines);
+    let cdir = a["out"].as_str().map(PathBuf::from).unwrap_or(dir.join("critic"));
+    let store = |v: Value, notes: Vec<String>, how: &str| -> Result<String, String> {
+        let judged = v["script_hash"].as_str().map(|x| x.to_string()).unwrap_or(hash.clone());
+        let rec = json!({"script_hash": judged, "how": how, "verdict": v});
+        wr(&dir.join("critic").join("verdict.json"), &serde_json::to_string_pretty(&rec).unwrap())?;
+        let mut hist = fs::OpenOptions::new().create(true).append(true).open(dir.join("critic").join("history.jsonl")).map_err(|e| e.to_string())?;
+        writeln!(hist, "{}", rec).map_err(|e| e.to_string())?;
+        let mut t = crate::critic::as_text(&rec["verdict"], &judged, &hash);
+        for n in notes { t += &format!("note: {n}\n"); }
+        Ok(t)
+    };
+    if let Some(v) = a["verdict"].as_str() {
+        let text = if Path::new(v.trim()).is_file() { rd(Path::new(v.trim()))? } else { v.to_string() };
+        let (mut verdict, notes) = crate::critic::normalise(crate::critic::extract_json(&text)?)?;
+        // the verdict judges the package that was built; if the script changed since, say so
+        let pkg_hash = fs::read_to_string(cdir.join("request.json")).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()).and_then(|r| r["script_hash"].as_str().map(|x| x.to_string()));
+        verdict["script_hash"] = json!(pkg_hash.unwrap_or(hash.clone()));
+        return Ok((store(verdict, notes, "verdict")?, vec![]));
+    }
+    if truthy(&a["status"]) {
+        let rec: Value = serde_json::from_str(&rd(&dir.join("critic").join("verdict.json")).map_err(|_| "no critic verdict yet for this session".to_string())?).map_err(|e| e.to_string())?;
+        return Ok((crate::critic::as_text(&rec["verdict"], rec["script_hash"].as_str().unwrap_or(""), &hash), vec![]));
+    }
+    let intent = match a["intent"].as_str() { Some(i) if !i.trim().is_empty() => { wr(&dir.join("critic").join("intent.txt"), i.trim())?; i.trim().to_string() } _ => fs::read_to_string(dir.join("critic").join("intent.txt")).unwrap_or_default() };
+    let mesh = match dir.join("mesh.json") { p if p.exists() && !truthy(&a["mannequin"]) => Some(crate::render::Mesh::from_json(&serde_json::from_str(&rd(&p)?).map_err(|e| format!("{}: {e}", p.display()))?, &sv)?), _ => None };
+    let refs: Vec<String> = a["reference"].as_str().map(|r| r.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect()).unwrap_or_default();
+    let opts = crate::critic::Opts { intent: &intent, body: a["body"].as_str(), references: refs, mesh: mesh.as_ref() };
+    let sum = crate::critic::package(&sv, &c, &lines, &opts, &cdir)?;
+    let abs = fs::canonicalize(&cdir).unwrap_or(cdir.clone());
+    let images: Vec<PathBuf> = sum["images"].as_array().unwrap().iter().map(|f| abs.join(f.as_str().unwrap())).collect();
+    let cmd = a["run"].as_str().filter(|x| !matches!(*x, "true" | "false" | "1" | "0")).map(|x| x.to_string()).or_else(|| std::env::var("JM_CRITIC_CMD").ok().filter(|x| !x.trim().is_empty()));
+    let run = !matches!(a["run"].as_str(), Some("false" | "0")) && a["run"] != json!(false);
+    if let (Some(cmd), true) = (cmd, run) {
+        let full = format!("{cmd} \"{}\"", abs.display());
+        let out = if cfg!(windows) { std::process::Command::new("cmd").args(["/C", &full]).output() } else { std::process::Command::new("sh").args(["-c", &full]).output() }
+            .map_err(|e| format!("cannot run critic command '{cmd}': {e}"))?;
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        if !out.status.success() { return Err(format!("critic command failed ({}): {}{}", out.status, String::from_utf8_lossy(&out.stderr).trim(), stdout.trim())); }
+        let (mut verdict, notes) = crate::critic::normalise(crate::critic::extract_json(&stdout)?)?;
+        verdict["script_hash"] = json!(hash);
+        return Ok((store(verdict, notes, &format!("run: {cmd}"))?, images));
+    }
+    let files: Vec<String> = images.iter().map(|p| p.display().to_string()).collect();
+    Ok((format!("critic package for script {hash} written to {} (body: {}).\n\
+Do not judge it yourself: you wrote the motion and will see what you meant. Give it to a separate model:\n\
+- a sub-agent with no other context: give it the text of {} and these images, and ask for the JSON answer:\n  {}\n\
+- another provider: python tools/critic/jm_critic.py \"{}\" --provider gemini|anthropic|openai (API key in the environment),\n  \
+or set JM_CRITIC_CMD to that command and critique runs it itself.\n\
+- no second model available: call critique with inline=true (MCP) and judge it strictly by prompt.md yourself (weaker).\n\
+Then record the answer: critique --verdict '<the JSON>' (or a path to a file holding it). Show the person only work that passed.",
+        abs.display(), sum["body"].as_str().unwrap_or("?"), abs.join("prompt.md").display(), files.join("\n  "), abs.display()), images))
+}
+
 pub const TOOLS: &[(&str, &str, &[(&str, &str, bool)])] = &[
     ("help", "Motion language reference: statements, selectors, joint values, workflow. Read this first.", &[]),
+    ("critique", "Critic pass before a person sees the motion. Builds a package (key-moment sheet, filmstrip, motion graphs, facts, prompt, answer schema) for a SEPARATE model to judge against the intent; with verdict=<its JSON> records the answer and returns the fix list. Runs the critic itself when JM_CRITIC_CMD is set.", &[("session", "session name", false), ("intent", "what the motion should be, in the user's words (stored; needed the first time)", false), ("verdict", "the critic's JSON answer, or a path to it: record it and get the fix list", false), ("reference", "comma list of reference images (png/jpg) showing how it should look", false), ("body", "override the detected body type, e.g. 'quadruped (wolf)'", false), ("run", "a command to run the critic with (package dir appended), or false to skip JM_CRITIC_CMD", false), ("status", "true: show the last verdict and whether the script changed since", false), ("inline", "MCP only: true returns the images and prompt inline, for hosts that must judge it themselves", false), ("out", "package folder (default <session>/critic)", false), ("mannequin", "true to draw the bone mannequin even if a mesh was fetched", false)]),
     ("host_ping", "Check that the Blender bridge add-on is reachable.", &[]),
     ("host_scene", "List armatures in the open Blender scene.", &[]),
     ("host_rig", "Read an armature from Blender, auto-map it to the canonical skeleton and start a session on it. Returns the mapping summary.", &[("session", "session name", false), ("armature", "armature object name (default: active)", false)]),

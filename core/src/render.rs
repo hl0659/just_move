@@ -126,10 +126,18 @@ impl Img {
 pub struct Options<'a> { pub frames: &'a [usize], pub views: &'a [String], pub size: usize, pub mesh: Option<&'a Mesh> }
 
 /// Returns PNG bytes of the contact sheet: one column per frame, one row per view.
-pub fn sheet(s: &Solver, c: &Compiled, o: &Options) -> Result<Vec<u8>, String> {
+pub fn sheet(s: &Solver, c: &Compiled, o: &Options) -> Result<Vec<u8>, String> { sheet_grid(s, c, o, o.frames.len(), false) }
+
+/// Like `sheet`, but frames wrap after `cols` columns: each band of frames has one row per view.
+/// Camera and framing are the same in every cell, so travel and height stay comparable; with
+/// `follow` the camera instead tracks the body sideways (same scale, same height in every cell),
+/// so the character fills the cell and only the floor grid shows the travel.
+pub fn sheet_grid(s: &Solver, c: &Compiled, o: &Options, cols: usize, follow: bool) -> Result<Vec<u8>, String> {
     let ss = 2; // supersampling
     let cell = o.size.clamp(64, 1024) * ss;
-    let (cols, rows) = (o.frames.len().max(1), o.views.len().max(1));
+    let cols = cols.clamp(1, o.frames.len().max(1));
+    let nviews = o.views.len().max(1);
+    let rows = nviews * o.frames.len().max(1).div_ceil(cols);
     let (w, h) = (cell * cols, cell * rows);
     if w / ss * (h / ss) > 40_000_000 { return Err("contact sheet too large; use fewer frames or a smaller size".into()); }
     let mut img = Img { w, h, px: vec![[0.96, 0.96, 0.97]; w * h], z: vec![f64::MAX; w * h] };
@@ -143,7 +151,19 @@ pub fn sheet(s: &Solver, c: &Compiled, o: &Options) -> Result<Vec<u8>, String> {
     if lo.x > hi.x { return Err("nothing to draw".into()); }
     lo.z = lo.z.min(s.rig.ground_z);
     let center = (lo + hi) * 0.5;
-    let radius = ((hi - lo).length() * 0.5).max(1e-6);
+    let mut radius = ((hi - lo).length() * 0.5).max(1e-6);
+    // per-cell centres when following: the middle of that frame's own bounds, at the shared height
+    let centers: Vec<DVec3> = geo.iter().map(|g| {
+        if !follow { return center; }
+        let (mut a, mut b) = (DVec3::splat(f64::MAX), DVec3::splat(f64::MIN));
+        for t in g { for p in t.0 { a = a.min(p); b = b.max(p); } }
+        if a.x > b.x { return center; }
+        let m = (a + b) * 0.5;
+        DVec3::new(m.x, m.y, center.z)
+    }).collect();
+    if follow {
+        radius = geo.iter().zip(&centers).map(|(g, m)| g.iter().flat_map(|t| t.0).map(|p| { let d = p - *m; (d.x * d.x + d.y * d.y).sqrt().max((d.z).abs()) }).fold(0.0, f64::max)).fold(1e-6, f64::max) * 1.15;
+    }
     let gz = s.rig.ground_z;
     for (ri, view) in o.views.iter().enumerate() {
         let dir = match view.as_str() {
@@ -158,8 +178,9 @@ pub fn sheet(s: &Solver, c: &Compiled, o: &Options) -> Result<Vec<u8>, String> {
         let light = (-dir * 0.7 + up * 0.6 - right * 0.35).normalize();
         let scale = cell as f64 * 0.46 / radius;
         for (ci, g) in geo.iter().enumerate() {
-            let (ox, oy) = (ci * cell, ri * cell);
+            let (ox, oy) = ((ci % cols) * cell, ((ci / cols) * nviews + ri) * cell);
             let clip = (ox, oy, ox + cell, oy + cell);
+            let center = centers[ci];
             let proj = |p: DVec3| { let r = p - center; (ox as f64 + cell as f64 * 0.5 + r.dot(right) * scale, oy as f64 + cell as f64 * 0.5 - r.dot(up) * scale, r.dot(dir)) };
             // floor: a grid, then flat shadows straight down, then the body with a depth buffer
             let step = s.rig.height * 0.25;

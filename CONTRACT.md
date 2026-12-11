@@ -325,6 +325,36 @@ padded with weight 0. Over `max_triangles` the bridge keeps an evenly spaced sub
 (holes, not decimation) and says so in `note`. `jm host_mesh` stores the file in the session; after
 that `jm render` needs no Blender.
 
+## 11. Critic pass (`jm critique`)
+
+The core prepares the material; it never calls a model. `jm critique -s S --intent "..."` writes
+into `<session>/critic/` (or `--out`): `keys.png` (up to 12 key moments, 6 per band, side and
+three-quarter rows, one shared camera), `strip.png` (every Nth frame from the side, about 30 cells,
+camera follows the body), `motion.png` (body height and travel, limb-end speeds, limb-end heights
+with authored contacts, largest per-frame joint rotation), `facts.md`, `prompt.md` and
+`request.json`:
+
+```json
+{"format": "jm.critic_request/1", "script_hash": "16 hex", "intent": "...", "body": "quadruped",
+ "prompt": "full prompt text", "images": [{"file": "keys.png", "what": "..."}],
+ "response_schema": {"JSON schema of the verdict"}}
+```
+
+The critic answers with a verdict:
+
+```json
+{"verdict": "pass" | "revise", "summary": "...",
+ "issues": [{"severity": "must_fix" | "should_fix" | "nitpick", "time": "0.80-1.00s", "part": "forelegs",
+             "seen": "...", "fix": "...", "confidence": "high" | "medium" | "low"}]}
+```
+
+`critique --verdict JSON_OR_PATH` extracts the first JSON object with a `verdict` field from the
+text, normalises severities, sets `verdict` to `revise` exactly when there is a must-fix issue, and
+stores it in `critic/verdict.json` (plus `critic/history.jsonl`) with the script hash of the package
+it judged. With `JM_CRITIC_CMD` set (or `--run "command"`), `critique` runs
+`command "<package dir>"` itself and reads the verdict from its stdout. Over MCP, `inline: true`
+returns the images and prompt in the tool result for hosts that cannot start a second model.
+
 ## Changelog
 
 - v1 (2026-12-11): first version.
@@ -341,3 +371,5 @@ that `jm render` needs no Blender.
   - Section 8: `bone:NAME`, `chain:NAME[i]`, chain effectors, `ref` / `layer`, `step`, `contact ... rest`.
   - Section 9: report also carries `joint_limit_count` and `airborne_frames`.
 - v1.2 (2026-12-11), additive: section 10, `jm.mesh/1`, bridge method `mesh.export`, core `render`.
+- Critic (additive, section 11): `jm critique`, `jm.critic_request/1`, the verdict format. Version number
+  left to the merge: PRs 5 and 7 both call their change v1.3.

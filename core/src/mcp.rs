@@ -27,7 +27,7 @@ pub fn serve() {
                 let props: serde_json::Map<String, Value> = params.iter().map(|(p, d, _)| {
                     let ty = match *p {
                         "n" | "size" | "max_triangles" | "start_frame" => "integer",
-                        "json" | "mannequin" => "boolean",
+                        "json" | "mannequin" | "inline" | "status" => "boolean",
                         _ => "string",
                     };
                     (p.to_string(), json!({"type": ty, "description": d}))
@@ -43,6 +43,18 @@ pub fn serve() {
                 else if tool == "render" {
                     match api::render_bytes(&args) {
                         Ok((png, what)) => Ok(json!({"content": [{"type": "image", "data": b64(&png), "mimeType": "image/png"}, {"type": "text", "text": what}], "isError": false})),
+                        Err(e) => Ok(json!({"content": [{"type": "text", "text": format!("ERR {e}")}], "isError": true})),
+                    }
+                }
+                else if tool == "critique" && (args["inline"] == true || args["inline"] == "true") && args.get("verdict").is_none() {
+                    let dir = std::path::PathBuf::from(std::env::var("JM_HOME").unwrap_or(".jm".into())).join(args["session"].as_str().unwrap_or("default"));
+                    match api::critique(&dir, &args) {
+                        Ok((text, images)) => {
+                            let prompt = images.first().and_then(|p| std::fs::read_to_string(p.with_file_name("prompt.md")).ok()).unwrap_or_default();
+                            let mut content = vec![json!({"type": "text", "text": format!("{text}\n\n---\n{prompt}")})];
+                            for p in &images { if let Ok(b) = std::fs::read(p) { content.push(json!({"type": "image", "data": b64(&b), "mimeType": if p.extension().is_some_and(|e| e == "jpg" || e == "jpeg") { "image/jpeg" } else { "image/png" }})); } }
+                            Ok(json!({"content": content, "isError": false}))
+                        }
                         Err(e) => Ok(json!({"content": [{"type": "text", "text": format!("ERR {e}")}], "isError": true})),
                     }
                 }

@@ -25,7 +25,15 @@ Command line form: `jm COMMAND -s SESSION [main argument] [--option value]`, for
    `host_mesh` has fetched the rig's real mesh once, then it draws the real character.
    `host_render` is the slower Blender render with materials; `svg` is a stick-figure sheet.
 5. `checkpoint NAME` before experiments, `rollback NAME` to return.
-6. `host_apply` bakes it in Blender (or `export` writes the clip file).
+6. **Before a person sees it, run the critic.** `critique "what the user asked for, in their words"`
+   writes a package (key-moment sheet, filmstrip, motion graphs, facts, prompt) for a *separate*
+   model to judge, because you wrote the motion and will see what you meant. Give the prompt and the
+   images to a sub-agent with no other context, or another provider (`tools/critic/jm_critic.py`,
+   or set `JM_CRITIC_CMD` and `critique` runs it itself). Record the answer with
+   `critique --verdict '<its JSON>'`; you get a fix list. Fix every must-fix item, run `critique`
+   again, and only show work that passed. `critique --status true` shows the last verdict and
+   whether the script changed since.
+7. `host_apply` bakes it in Blender (or `export` writes the clip file).
 
 How to build a motion that reads well: block the big poses first (anticipation, the action, the
 settle), get the timing right with `ease`, then add `overshoot`, `lag`, `spring` and `shake`. Pin
