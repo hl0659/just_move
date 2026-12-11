@@ -4,6 +4,7 @@
 //! smooth -> bone rotations and root trajectory -> floor levelling, foot
 //! contacts and foot locking -> key reduction -> `jm.ref/1`.
 
+pub mod bvh;
 pub mod cleanup;
 pub mod export;
 pub mod filter;
@@ -16,7 +17,8 @@ pub mod synth;
 use cleanup::{CleanupStats, Contact, ContactParams, GroundStats, Motion};
 use glam::DQuat;
 use keys::{KeyParams, KeyResult};
-use landmarks::{LandmarkDoc, Track};
+use landmarks::{InputStats, LandmarkDoc, Track};
+use skeleton::{Skeleton, BONE_COUNT};
 pub use solve::RootMotion;
 
 #[derive(Clone, Debug)]
@@ -69,7 +71,9 @@ impl Default for Options {
 }
 
 pub struct Solved {
-    pub track: Track,
+    /// Per frame, per bone confidence (0..1).
+    pub conf: Vec<[f64; BONE_COUNT]>,
+    pub input: InputStats,
     pub motion: Motion,
     pub contacts: Vec<Contact>,
     pub ground: GroundStats,
@@ -106,6 +110,21 @@ pub fn run(doc: &LandmarkDoc, o: &Options) -> Result<Solved, String> {
     solve::smooth_rotations(&mut global, o.fps, o.cutoff_hz);
     let skeleton = solve::measure_skeleton(&track, &global);
 
+    let conf = export::track_confidence(&track);
+    Ok(finish(global, root, skeleton, conf, track.stats.clone(), despiked_bone_frames, o))
+}
+
+/// The back half of the pipeline, shared by every input kind: face forward,
+/// level the ground, find and lock contacts, reduce to keys.
+pub fn finish(
+    mut global: Vec<[DQuat; BONE_COUNT]>,
+    mut root: Vec<glam::DVec3>,
+    skeleton: Skeleton,
+    conf: Vec<[f64; BONE_COUNT]>,
+    input: InputStats,
+    despiked_bone_frames: usize,
+    o: &Options,
+) -> Solved {
     let mut yaw_applied_deg = 0.0;
     if o.face_forward {
         if let Some(h) = heading(global[0][skeleton::Bone::Hips.idx()]) {
@@ -123,12 +142,10 @@ pub fn run(doc: &LandmarkDoc, o: &Options) -> Result<Solved, String> {
     }
     let mut motion = Motion { fps: o.fps, skeleton, root, global };
 
-    let conf: Vec<[f64; 4]> = (0..motion.len())
-        .map(|f| std::array::from_fn(|e| export::bone_confidence(&track, skeleton::EFFECTORS[e].chain.2, f)))
-        .collect();
-    let ground = motion.level_ground(&conf, &o.contact, o.level_ground);
+    let limb_conf: Vec<[f64; 4]> = conf.iter().map(|c| std::array::from_fn(|e| c[skeleton::EFFECTORS[e].chain.2.idx()])).collect();
+    let ground = motion.level_ground(&limb_conf, &o.contact, o.level_ground);
     let contacts = motion.detect_contacts(&o.contact);
     let cleanup = if o.foot_lock { motion.lock_feet(&contacts, &o.contact) } else { CleanupStats::default() };
     let keys = keys::reduce(&motion, &contacts, &o.key);
-    Ok(Solved { track, motion, contacts, ground, cleanup, keys, yaw_applied_deg, despiked_bone_frames })
+    Solved { conf, input, motion, contacts, ground, cleanup, keys, yaw_applied_deg, despiked_bone_frames }
 }

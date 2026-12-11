@@ -127,7 +127,7 @@ fn noisy_walk_gets_contacts_and_planted_feet() {
     let locked = run(&doc, &Options::default()).unwrap();
     let unlocked = run(&doc, &Options { foot_lock: false, ..Options::default() }).unwrap();
     assert_eq!(locked.motion.len(), 120);
-    assert_eq!(locked.track.stats.frames_without_person, 4);
+    assert_eq!(locked.input.frames_without_person, 4);
 
     // Both feet get contacts, roughly two each over four half-cycles each.
     for side in 0..2 {
@@ -177,8 +177,8 @@ fn ref_document_follows_the_contract() {
     let truth = planted_walk(60, 30.0);
     let doc = landmarks_from_motion(&truth, 1280, 720, 60.0);
     let s = run(&doc, &Options::default()).unwrap();
-    let opts = export::RefOptions { name: "walk", estimator: "synthetic", notes: "", rotations: true, extensions: false };
-    let v = export::ref_doc(&s.motion, &s.track, &s.contacts, &s.keys, &opts);
+    let opts = export::RefOptions { name: "walk", estimator: "synthetic", notes: "", kind: "video", rotations: true, extensions: false };
+    let v = export::ref_doc(&s.motion, &s.conf, &s.contacts, &s.keys, &opts);
     assert_eq!(v["format"], "jm.ref/1");
     assert_eq!(v["space"], "jm");
     assert_eq!(v["frame_count"], 60);
@@ -223,10 +223,10 @@ fn result_faces_forward_whatever_the_camera_angle() {
             *q = turn * *q;
         }
     }
-    let opts = export::RefOptions { name: "t", estimator: "synthetic", notes: "", rotations: true, extensions: true };
+    let opts = export::RefOptions { name: "t", estimator: "synthetic", notes: "", kind: "video", rotations: true, extensions: true };
     let solve = |m: &Motion| {
         let s = run(&landmarks_from_motion(m, 1280, 720, 60.0), &Options::default()).unwrap();
-        (export::ref_doc(&s.motion, &s.track, &s.contacts, &s.keys, &opts), s.yaw_applied_deg)
+        (export::ref_doc(&s.motion, &s.conf, &s.contacts, &s.keys, &opts), s.yaw_applied_deg)
     };
     let (a, yaw_a) = solve(&truth);
     let (b, yaw_b) = solve(&turned);

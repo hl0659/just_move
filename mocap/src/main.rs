@@ -38,6 +38,25 @@ enum Cmd {
         #[command(flatten)]
         solve: SolveArgs,
     },
+    /// BVH motion capture file -> jm.ref/1, through the same ground, contact and key cleanup.
+    /// For clips from mocap libraries or from any other capture tool that exports BVH.
+    Bvh {
+        bvh: PathBuf,
+        /// Name a joint by hand when it is not recognised: --map upper_arm.L=JointName (repeatable).
+        #[arg(long = "map", value_name = "CANONICAL=JOINT")]
+        map: Vec<String>,
+        /// Start/end of the part to use, seconds.
+        #[arg(long)]
+        start: Option<f64>,
+        #[arg(long)]
+        end: Option<f64>,
+        /// Also pin planted feet and hands (off by default for mocap, which is already clean;
+        /// contacts are detected and exported either way).
+        #[arg(long)]
+        lock: bool,
+        #[command(flatten)]
+        solve: SolveArgs,
+    },
     /// Landmarks JSON (jm-landmarks/1) -> jm.ref/1.
     Solve {
         landmarks: PathBuf,
@@ -119,6 +138,40 @@ fn main() -> ExitCode {
 fn real_main() -> Result<(), String> {
     match Cli::parse().cmd {
         Cmd::Solve { landmarks, solve } => run_solve(&landmarks, &solve),
+        Cmd::Bvh { bvh, map, start, end, lock, solve } => {
+            let text = std::fs::read_to_string(&bvh).map_err(|e| format!("{}: {e}", bvh.display()))?;
+            let mut parsed = jm_mocap::bvh::Bvh::parse(&text).map_err(|e| format!("{}: {e}", bvh.display()))?;
+            // Trim to the requested time range.
+            let to_frame = |t: f64| ((t / parsed.frame_time).round().max(0.0) as usize).min(parsed.frames.len());
+            let (a, b) = (start.map(to_frame).unwrap_or(0), end.map(to_frame).unwrap_or(parsed.frames.len()));
+            if b <= a + 1 {
+                return Err("--start/--end leave fewer than 2 frames".into());
+            }
+            parsed.frames = parsed.frames[a..b].to_vec();
+            let mut overrides = std::collections::HashMap::new();
+            for m in &map {
+                let (k, v) = m.split_once('=').ok_or_else(|| format!("--map expects CANONICAL=JOINT, got '{m}'"))?;
+                overrides.insert(k.to_string(), v.to_string());
+            }
+            let mut o = options(&solve);
+            // Mocap is recorded on a level floor; the tilt fit is only for tilted cameras.
+            o.level_ground = false;
+            o.foot_lock = lock && !solve.no_foot_lock;
+            let m = jm_mocap::bvh::to_motion(&parsed, o.fps, &overrides)?;
+            let conf = vec![[1.0; jm_mocap::skeleton::BONE_COUNT]; m.root.len()];
+            let s = jm_mocap::finish(m.global, m.root, m.skeleton, conf, m.input, 0, &o);
+            let used: Vec<String> = m.mapping.iter().map(|(c, j)| format!("{c}={j}")).collect();
+            let notes = format!(
+                "source {}; BVH mocap, units scaled by {:.4}; joints used: {}; contact lock {}; turned {:.0} deg about vertical to face forward; removed {:.1} deg ground tilt",
+                bvh.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+                m.scale,
+                used.join(" "),
+                if o.foot_lock { "on" } else { "off" },
+                s.yaw_applied_deg,
+                s.ground.tilt_deg
+            );
+            write_outputs(&s, &solve, &o, "mocap", "bvh", &notes, &m.warnings)
+        }
         Cmd::Demo { solve } => {
             let truth = jm_mocap::synth::planted_walk(120, 30.0);
             let doc = jm_mocap::synth::landmarks_from_motion(&truth, 1280, 720, 60.0);
@@ -156,8 +209,18 @@ fn run_solve(landmarks: &Path, a: &SolveArgs) -> Result<(), String> {
     solve_doc(&doc, a)
 }
 
-fn solve_doc(doc: &LandmarkDoc, a: &SolveArgs) -> Result<(), String> {
-    let mut o = Options { fps: a.fps, cutoff_hz: a.cutoff, fov_deg: a.fov, foot_lock: !a.no_foot_lock, face_forward: !a.keep_camera_facing, level_ground: !a.no_level, despike: !a.no_despike, repair_flips: !a.no_flip_repair, ..Options::default() };
+fn options(a: &SolveArgs) -> Options {
+    let mut o = Options {
+        fps: a.fps,
+        cutoff_hz: a.cutoff,
+        fov_deg: a.fov,
+        foot_lock: !a.no_foot_lock,
+        face_forward: !a.keep_camera_facing,
+        level_ground: !a.no_level,
+        despike: !a.no_despike,
+        repair_flips: !a.no_flip_repair,
+        ..Options::default()
+    };
     o.root_motion = match a.root {
         RootArg::Full => RootMotion::Full,
         RootArg::NoDepth => RootMotion::NoDepth,
@@ -166,13 +229,12 @@ fn solve_doc(doc: &LandmarkDoc, a: &SolveArgs) -> Result<(), String> {
     o.key.pos_tol_frac = a.key_tol;
     o.key.rot_tol_deg = a.key_rot_tol;
     o.key.max_keys = a.max_keys.max(2);
-    let s = jm_mocap::run(doc, &o)?;
+    o
+}
 
-    let name = a
-        .name
-        .clone()
-        .or_else(|| a.out.file_stem().map(|s| s.to_string_lossy().into_owned()))
-        .unwrap_or_else(|| "ref".into());
+fn solve_doc(doc: &LandmarkDoc, a: &SolveArgs) -> Result<(), String> {
+    let o = options(a);
+    let s = jm_mocap::run(doc, &o)?;
     let notes = format!(
         "source {}; monocular estimate; assumed fov {} deg; root motion {}; contact lock {}; body smoothing {} Hz; turned {:.0} deg about vertical to face forward; removed {:.1} deg ground tilt",
         doc.source,
@@ -183,15 +245,35 @@ fn solve_doc(doc: &LandmarkDoc, a: &SolveArgs) -> Result<(), String> {
         s.yaw_applied_deg,
         s.ground.tilt_deg
     );
+    write_outputs(&s, a, &o, "video", &doc.backend, &notes, &[])
+}
+
+fn write_outputs(s: &jm_mocap::Solved, a: &SolveArgs, o: &Options, kind: &str, estimator: &str, notes: &str, extra_warnings: &[String]) -> Result<(), String> {
+    let name = a
+        .name
+        .clone()
+        .or_else(|| a.out.file_stem().map(|s| s.to_string_lossy().into_owned()))
+        .unwrap_or_else(|| "ref".into());
     let ref_doc = export::ref_doc(
         &s.motion,
-        &s.track,
+        &s.conf,
         &s.contacts,
         &s.keys,
-        &export::RefOptions { name: &name, estimator: &doc.backend, notes: &notes, rotations: !a.no_rotations, extensions: !a.strict },
+        &export::RefOptions { name: &name, estimator, notes, kind, rotations: !a.no_rotations, extensions: !a.strict },
     );
     let keys_doc = export::keys_doc(&s.motion, &s.contacts, &s.keys, &name);
-    let report = export::report(&name, &s.motion, &s.track, &s.track.stats, &s.contacts, &s.ground, &s.cleanup, &s.keys, o.foot_lock, s.yaw_applied_deg, s.despiked_bone_frames);
+    let mut report = export::report(&name, &s.motion, &s.conf, &s.input, &s.contacts, &s.ground, &s.cleanup, &s.keys, o.foot_lock, s.yaw_applied_deg, s.despiked_bone_frames);
+    if !extra_warnings.is_empty() {
+        let joined = extra_warnings.join("; ");
+        report.text = if report.text.ends_with("warn: none") {
+            format!("{}warn: {joined}", report.text.strip_suffix("warn: none").unwrap())
+        } else {
+            format!("{}; {joined}", report.text)
+        };
+        if let Some(w) = report.json["warnings"].as_array_mut() {
+            w.extend(extra_warnings.iter().map(|x| serde_json::Value::String(x.clone())));
+        }
+    }
 
     if let Some(dir) = a.out.parent().filter(|d| !d.as_os_str().is_empty()) {
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;

@@ -75,10 +75,17 @@ pub fn bone_confidence(track: &Track, b: Bone, f: usize) -> f64 {
     src.iter().map(|&i| track.vis[f][i]).sum::<f64>() / src.len() as f64
 }
 
+/// Per frame, per bone confidence for a landmark track.
+pub fn track_confidence(track: &Track) -> Vec<[f64; BONE_COUNT]> {
+    (0..track.len()).map(|f| std::array::from_fn(|i| bone_confidence(track, BONES[i], f))).collect()
+}
+
 pub struct RefOptions<'a> {
     pub name: &'a str,
     pub estimator: &'a str,
     pub notes: &'a str,
+    /// `source.kind`: "video" or "mocap".
+    pub kind: &'a str,
     /// Include world-space rotations (they carry twist, which points cannot).
     pub rotations: bool,
     /// Include the `contacts` and `keys` fields, which CONTRACT.md v1 does not define.
@@ -86,7 +93,7 @@ pub struct RefOptions<'a> {
 }
 
 /// Build the `jm.ref/1` document. The hips start above the origin; the floor is z = 0.
-pub fn ref_doc(motion: &Motion, track: &Track, contacts: &[Contact], keys: &KeyResult, o: &RefOptions) -> Value {
+pub fn ref_doc(motion: &Motion, confidence: &[[f64; BONE_COUNT]], contacts: &[Contact], keys: &KeyResult, o: &RefOptions) -> Value {
     let n = motion.len();
     let origin = DVec3::new(motion.root[0].x, 0.0, motion.root[0].z);
     let mut points: Map<String, Value> = Map::new();
@@ -107,7 +114,7 @@ pub fn ref_doc(motion: &Motion, track: &Track, contacts: &[Contact], keys: &KeyR
     }
     for b in BONES {
         points.insert(canonical(b).into(), json!(series[b.idx()]));
-        let c: Vec<f64> = (0..n).map(|f| (bone_confidence(track, b, f) * 1e3).round() / 1e3).collect();
+        let c: Vec<f64> = (0..n).map(|f| (confidence[f][b.idx()] * 1e3).round() / 1e3).collect();
         conf.insert(canonical(b).into(), json!(c));
         if o.rotations {
             // Tracks are sign-continuous already; start each with w >= 0.
@@ -128,7 +135,7 @@ pub fn ref_doc(motion: &Motion, track: &Track, contacts: &[Contact], keys: &KeyR
         "space": "jm",
         "points": points,
         "confidence": conf,
-        "source": {"kind": "video", "estimator": o.estimator, "notes": o.notes},
+        "source": {"kind": o.kind, "estimator": o.estimator, "notes": o.notes},
     });
     if o.rotations {
         doc["rotations"] = Value::Object(rots);
@@ -226,7 +233,7 @@ pub struct Report {
 pub fn report(
     name: &str,
     motion: &Motion,
-    track: &Track,
+    confidence: &[[f64; BONE_COUNT]],
     input: &InputStats,
     contacts: &[Contact],
     ground: &GroundStats,
@@ -241,7 +248,7 @@ pub fn report(
     let mut low: Vec<String> = Vec::new();
     let mut conf = Map::new();
     for b in BONES {
-        let mean = (0..n).map(|f| bone_confidence(track, b, f)).sum::<f64>() / n as f64;
+        let mean = (0..n).map(|f| confidence[f][b.idx()]).sum::<f64>() / n as f64;
         conf.insert(canonical(b).into(), json!((mean * 100.0).round() / 100.0));
         if mean < 0.5 {
             low.push(canonical(b).to_string());

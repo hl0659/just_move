@@ -42,6 +42,20 @@ Useful flags: `--root full|no-depth|none` (how much travel to keep), `--cutoff 7
 `--no-flip-repair`, `--no-despike`,
 `--no-rotations`, `--strict` (only contract v1 fields), `--key-tol 0.05 --key-rot-tol 20 --max-keys 40`, `--json`.
 
+### Motion-capture files (BVH)
+
+```
+target/release/jm-mocap bvh walk.bvh -o out/walk.json --start 0.5 --end 4
+```
+
+Reads a BVH file (clips from open mocap libraries, or the export of any other capture tool,
+including better video-mocap systems than the built-in one), converts its rotations to the
+contract's T-pose convention, and runs the same contact detection and key reduction. Joints are
+recognised by name; name any it misses with `--map upper_arm.L=JointName`. Mocap is assumed level
+and planted, so tilt fitting is off and `--lock` is opt-in.
+
+`jm-mocap demo -o out/demo.json` runs the solver on a built-in synthetic walk: no video, no Python.
+
 ### Filming tips (they matter more than any setting)
 
 One person, whole body in frame including the feet, camera still and roughly level at chest height,
@@ -81,12 +95,14 @@ One person, whole body in frame including the feet, camera still and roughly lev
 
 ## Tests
 
-`cargo test` builds known motions, turns them into the landmarks an estimator would report, and
-checks the solver against the truth: rotations round-trip exactly on 200 random poses; root travel
-is recovered; a noisy walk gets contacts and feet that stop sliding; a camera pitched 12 degrees is
-levelled; the result is the same from any camera side; a stretch of front/back confusion is
-mirrored back exactly; rotation glitches are removed while real moves stay; the output follows the
-contract's axes. There is no test against real motion-capture ground truth (see SHORTCUTS.md).
+`cargo test` (16 tests) builds known motions, turns them into the landmarks an estimator would
+report, and checks the solver against the truth: rotations round-trip exactly on 200 random poses;
+root travel is recovered; a noisy walk gets contacts and feet that stop sliding; a camera pitched
+12 degrees is levelled; the result is the same from any camera side; a stretch of front/back
+confusion is mirrored back exactly; rotation glitches are removed while real moves stay; the output
+follows the contract's axes. For BVH: a known motion written out in centimetres with an A-pose rest
+comes back exactly; unknown joint names fail with a usable message. There is no test against real
+motion-capture ground truth for the video path (see SHORTCUTS.md).
 
 ## Options researched (2026-12-11) and why this one
 
@@ -100,7 +116,7 @@ allow use in a public tool. "Verified" means I read the licence text or model ca
 | SAM 3D Body (Meta) | Single-image full-body mesh recovery on the MHR rig, no SMPL | "SAM License" for code and weights (text not read today, so commercial terms unconfirmed); weights gated on Hugging Face; per-image, needs a GPU | Best candidate for a higher-quality second backend. Not integrated: licence unread, GPU needed, no temporal model. |
 | Kimodo (NVIDIA) | Text and constraints to motion, diffusion | Code Apache-2.0; SOMA/G1 checkpoints under "NVIDIA Open Model" licence, SMPL-X checkpoint under an R&D licence (per its README; terms not read today). Needs about 17 GB VRAM, or 3 GB with the text encoder on CPU | Most promising text-to-motion option for ordinary motions. Not integrated. Unlikely to know "feral roar". |
 | HY-Motion 1.0 (Tencent) | Text to motion, flow matching | Licence not confirmed; trained partly on video processed with GVHMR; outputs SMPL-H | Not integrated. |
-| Open motion libraries (CMU mocap, 100STYLE, others) | Retrieve a similar clip and adapt it | CMU states free use; 100STYLE is CC BY 4.0 (both from prior knowledge, not re-read today). AMASS, LAFAN1, Bandai-Namco, Mixamo redistribution are restricted | Sensible next input: a BVH importer feeding the same cleanup would unlock them. Not built. |
+| Open motion libraries (CMU mocap, 100STYLE, others) | Retrieve a similar clip and adapt it | CMU states free use; 100STYLE is CC BY 4.0 (both from prior knowledge, not re-read today). AMASS, LAFAN1, Bandai-Namco, Mixamo redistribution are restricted | **Importer built** (`jm-mocap bvh`), checked on two CMU clips. Finding the right clip is still manual. |
 
 The design keeps the estimator swappable: anything that can write `jm-landmarks/1` (33 landmarks) or
 its own `jm.ref/1` plugs in without touching the core.
