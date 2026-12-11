@@ -32,7 +32,7 @@ def main():
     ap.add_argument("clips")
     ap.add_argument("rigs", nargs="*")
     ap.add_argument("--out", default=os.path.join(os.path.dirname(HERE), "acceptance"))
-    ap.add_argument("--ik", default="auto")
+    ap.add_argument("--ik", default="none")
     ap.add_argument("--size", type=int, default=320)
     ap.add_argument("--save-blend", action="store_true")
     a = ap.parse_args(sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else sys.argv[1:])

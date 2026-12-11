@@ -61,6 +61,10 @@ def m_mesh_measure(p):
                            floor_z=p.get("floor_z", 0.0), contact_eps=p.get("contact_eps", 0.01))
 
 
+def m_mesh_export(p):
+    return measure.export_mesh(_arm(p), max_triangles=p.get("max_triangles", 30000), path=p.get("path"))
+
+
 def m_snapshot_take(p):
     return snapshot.take(_arm(p), label=p.get("label", ""))
 
@@ -112,6 +116,7 @@ METHODS = {
     "pose.readback": m_pose_readback,
     # bridge extensions (not in CONTRACT.md v1)
     "mesh.measure": m_mesh_measure,
+    "mesh.export": m_mesh_export,
     "snapshot.take": m_snapshot_take,
     "snapshot.list": m_snapshot_list,
     "snapshot.restore": m_snapshot_restore,

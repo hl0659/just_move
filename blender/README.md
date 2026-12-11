@@ -35,6 +35,7 @@ Bridge extensions:
 | Method | Params | Result |
 | --- | --- | --- |
 | `mesh.measure` | `armature`, `frames`, `groups` `{name: [bones]}`, `pairs` `[[a, b]]`, `floor_z`, `contact_eps` | per group: lowest height, floor penetration, contact runs, foot slide; per pair: deepest self-penetration and frame; whole body floor penetration |
+| `mesh.export` | `armature`, `max_triangles` (30000), `path` | writes the skinned rest mesh as `jm.mesh/1` and returns its path, so the core can draw the real character without Blender. Over the limit it subsamples triangles (holes), it does not decimate |
 | `snapshot.take` / `snapshot.list` / `snapshot.restore` | `armature`, `label` / `id` | `clip.apply` takes one automatically; restore brings back action, pose, switches, frame range and fps |
 | `rig.build` | `rig` (a `jm.rig/1` object or path), `name` | builds a bones-only armature from a description |
 | `file.open` / `file.save` | `path` | `.blend`, `.glb`, `.gltf`, `.vrm`, `.fbx` |

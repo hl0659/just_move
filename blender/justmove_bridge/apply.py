@@ -86,6 +86,27 @@ def rigify_controls(arm, bones, ik_limbs=()):
         if base == "spine" and "torso" in pb:
             e["pos_control"] = "torso"
         table[b] = e
+    # Neck: Rigify's neck is a bendy chain between the neck and head controls, so
+    # the base of the head drifts centimetres from where a rigid chain puts it.
+    # Solve neck segments and head together, tweak controls included, and match
+    # joint positions as well as rotations.
+    head_b = spine[-1] if spine else None
+    neck_bs = [x for x in spine[:-1] if not (table.get(x) or {}).get("block") and
+               ("spine_fk" + x[len("DEF-spine"):]) not in pb]
+    if head_b in table and "head" in pb and "neck" in pb and neck_bs and any(x in table for x in neck_bs + [head_b]):
+        dofs = [("neck", 'r')]
+        for x in neck_bs + [head_b]:
+            tw = "tweak_" + x[4:]
+            if tw in pb:
+                dofs += [(tw, 'r')] + ([(tw, 't')] if x != neck_bs[0] else [])
+        dofs.append(("head", 'r'))
+        for i, x in enumerate(neck_bs + [head_b]):
+            ctrl = "head" if x == head_b else ("neck" if i == 0 else "tweak_" + x[4:])
+            if ctrl not in pb:
+                ctrl = "neck"
+            table[x] = {"control": ctrl, "measure": x, "block": "neck", "dofs": dofs, "match_pos": i > 0,
+                        "passive_target": x not in bones}
+        notes.append("Rigify neck and head solved together with the neck tweak controls so the head base lands where the clip puts it")
     ik_parents = set()
     used_ik = []
     for stem, side in ik_limbs:
@@ -137,6 +158,9 @@ def resolve_controls(arm, bones, overrides=None, ik_limbs=()):
             pbone = arm.pose.bones[b]
             if any(not c.mute for c in pbone.constraints):
                 unresolved.append(b)
+    for b, e in table.items():
+        if b not in out and e.get("block") and e.get("passive_target"):
+            out[b] = e     # untracked bone that takes part in a block solve
     return out, props, notes, unresolved
 
 
@@ -484,9 +508,11 @@ def _apply_controls(arm, tracks, n, f0, scale, table, props, notes, act_name, re
         p = rigmod.described_parent(arm, b, names)
         parents[b.name] = p.name if p else None
     tmap = {t["bone"]: t for t in tracks}
+    extra = [b for b in table if b not in tmap]          # untracked bones that join a block solve
+    solve = [t["bone"] for t in tracks] + extra
     # hierarchy order over the described skeleton, limited to ancestors of tracked bones
     needed = set()
-    for b in tmap:
+    for b in solve:
         x = b
         while x is not None and x not in needed:
             needed.add(x)
@@ -510,10 +536,10 @@ def _apply_controls(arm, tracks, n, f0, scale, table, props, notes, act_name, re
             p = parents[p]
         depth[b] = 0 if p is None else depth[p] + 1
     blocks = {}
-    for t in tracks:
-        blk = table[t["bone"]].get("block")
+    for b in [x for x in order if x in table]:
+        blk = table[b].get("block")
         if blk:
-            blocks.setdefault(blk, []).append(t["bone"])
+            blocks.setdefault(blk, []).append(b)
     in_block = {b for bs in blocks.values() for b in bs}
     levels = {}
     for t in tracks:
@@ -550,7 +576,7 @@ def _apply_controls(arm, tracks, n, f0, scale, table, props, notes, act_name, re
     pos_bones = {b for b in tmap if tmap[b].get("loc") or depth[b] == 0}
     controls = []
     loc_controls = set()
-    for t in tracks:
+    for t in [{"bone": b} for b in solve]:
         e = table[t["bone"]]
         if e["control"] is None:
             continue
@@ -572,10 +598,10 @@ def _apply_controls(arm, tracks, n, f0, scale, table, props, notes, act_name, re
             loc_controls.add(pc)
     samples = {c: {"rot": [], "loc": [], "path": None} for c in controls}
     stores = {c: {} for c in controls}
-    err_rot = {b: 0.0 for b in tmap}
-    err_rot_f = {b: None for b in tmap}
-    err_pos = {b: 0.0 for b in tmap if b in pos_bones or table[b].get("match_pos")}
-    err_head = {b: 0.0 for b in tmap}
+    err_rot = {b: 0.0 for b in solve}
+    err_rot_f = {b: None for b in solve}
+    err_pos = {b: 0.0 for b in solve if b in pos_bones or table[b].get("match_pos")}
+    err_head = {b: 0.0 for b in solve}
     iters_used = 0
     updates = 0
     jac_cache = {}
@@ -620,7 +646,7 @@ def _apply_controls(arm, tracks, n, f0, scale, table, props, notes, act_name, re
                 iters_used = max(iters_used, it + 1)
         view_layer.update()
         updates += 1
-        for b in tmap:
+        for b in solve:
             meas = arm.pose.bones[table[b]["measure"]]
             dq = pose[b].to_quaternion() @ meas.matrix.to_quaternion().inverted()
             a = dq.angle
@@ -660,7 +686,7 @@ def _apply_controls(arm, tracks, n, f0, scale, table, props, notes, act_name, re
         mod.show_viewport = True
     follow = {}
     ik_report = {}
-    for b in tmap:
+    for b in solve:
         e = {"control": table[b]["control"] or "(none, passive)", "rot_err_deg_max": round(err_rot[b], 3),
              "head_err_m_max": round(err_head[b], 5)}
         if b in err_pos:
@@ -674,7 +700,7 @@ def _apply_controls(arm, tracks, n, f0, scale, table, props, notes, act_name, re
             if not ok:
                 e["frame"] = err_rot_f[b]
                 follow[b] = e
-        elif err_rot[b] > 1.0 or err_pos.get(b, 0) > 0.002:
+        elif err_rot[b] > 1.0 or err_pos.get(b, 0) > 0.002 or err_head[b] > 0.005:
             e["frame"] = err_rot_f[b]
             follow[b] = e
     worst_b = max(err_rot, key=lambda k: err_rot[k])
@@ -683,7 +709,7 @@ def _apply_controls(arm, tracks, n, f0, scale, table, props, notes, act_name, re
         "control_follow_worst": {"bone": worst_b, "control": table[worst_b]["control"],
                                  "deg": round(err_rot[worst_b], 3), "frame": err_rot_f[worst_b]},
         "control_follow_over_tolerance": follow,
-        "control_follow_tolerance": {"rot_deg": 1.0, "pos_m": 0.002,
+        "control_follow_tolerance": {"rot_deg": 1.0, "pos_m": 0.002, "any_joint_position_m": 0.005,
                                      "ik_limbs": "joint position 0.01 m, end bone rotation 1 deg"},
         "ik_limbs": ik_report,
         "solver": {"max_iters_used": iters_used, "max_iters": MAX_ITERS, "depsgraph_updates": updates},

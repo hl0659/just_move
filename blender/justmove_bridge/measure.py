@@ -175,3 +175,86 @@ def measure(arm, frames=None, groups=None, pairs=None, floor_z=0.0, contact_eps=
         "meshes": [m.name for m in meshes],
         "empty_groups": empty,
     }
+
+
+def export_mesh(arm, max_triangles=30000, path=None):
+    """mesh.export (bridge extension): the character's skinned mesh as jm.mesh/1,
+    so the core can draw the real character without Blender. Rest positions in
+    the rig.describe space, all meshes bound to the armature merged, top four
+    bone influences per vertex."""
+    import json
+    import os
+    import tempfile
+    meshes = rigmod.bound_meshes(arm)
+    if not meshes:
+        raise ValueError(f"no mesh is bound to armature {arm.name!r}")
+    verts, tris, idx, wts = [], [], [], []
+    bones, bone_ix = [], {}
+    offs = 0
+    notes = ["base meshes without modifiers (so without subdivision, mirror or shape keys from drivers); "
+             "rest positions come from the mesh data, not from the current pose"]
+    for m in meshes:
+        me = m.data
+        n = len(me.vertices)
+        co = np.empty(n * 3, dtype=np.float64)
+        me.vertices.foreach_get("co", co)
+        mw = np.array(m.matrix_world)
+        co = co.reshape(n, 3) @ mw[:3, :3].T + mw[:3, 3]
+        me.calc_loop_triangles()
+        t = np.empty(len(me.loop_triangles) * 3, dtype=np.int64)
+        me.loop_triangles.foreach_get("vertices", t)
+        names = {g.index: g.name for g in m.vertex_groups}
+        for v in me.vertices:
+            infl = sorted(((g.weight, names.get(g.group)) for g in v.groups
+                           if names.get(g.group) in arm.data.bones and g.weight > 0), reverse=True)[:4]
+            tot = sum(w for w, _ in infl) or 1.0
+            ii, ww = [], []
+            for w, nm in infl:
+                if nm not in bone_ix:
+                    bone_ix[nm] = len(bones)
+                    bones.append(nm)
+                ii.append(bone_ix[nm])
+                ww.append(round(w / tot, 4))
+            while len(ii) < 4:
+                ii.append(0)
+                ww.append(0.0)
+            idx.append(ii)
+            wts.append(ww)
+        verts.append(co)
+        tris.append(t.reshape(-1, 3) + offs)
+        offs += n
+    verts = np.concatenate(verts)
+    tris = np.concatenate(tris)
+    total = len(tris)
+    if max_triangles and total > max_triangles:
+        # no decimation: keep an evenly spaced subset of triangles (holes appear),
+        # then drop vertices nothing uses
+        keep = np.linspace(0, total - 1, int(max_triangles)).astype(np.int64)
+        tris = tris[keep]
+        used = np.unique(tris)
+        remap = -np.ones(len(verts), dtype=np.int64)
+        remap[used] = np.arange(len(used))
+        tris = remap[tris]
+        verts = verts[used]
+        idx = [idx[i] for i in used]
+        wts = [wts[i] for i in used]
+        notes.append(f"over max_triangles: kept {len(tris)} of {total} triangles evenly spaced, NOT decimated, "
+                     f"so the surface has holes")
+    unweighted = sum(1 for w in wts if w[0] == 0.0)
+    if unweighted:
+        notes.append(f"{unweighted} vertices have no bone weight and will not move")
+    out = {
+        "format": "jm.mesh/1", "name": arm.name,
+        "vertices": [[round(float(x), 5) for x in v] for v in verts],
+        "triangles": tris.tolist(),
+        "skin": {"bones": bones, "indices": idx, "weights": wts},
+        "note": "; ".join(notes),
+        "source_meshes": [m.name for m in meshes], "source_triangles": int(total),
+    }
+    if path is None:
+        fd, path = tempfile.mkstemp(prefix="jm_mesh_", suffix=".json")
+        os.close(fd)
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump(out, fh, separators=(",", ":"))
+    return {"path": path, "format": "jm.mesh/1", "vertices": len(out["vertices"]), "triangles": len(out["triangles"]),
+            "bones": len(bones), "note": out["note"], "bytes": os.path.getsize(path)}
