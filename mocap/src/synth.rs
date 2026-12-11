@@ -2,10 +2,11 @@
 //! by the tests to check the solver against ground truth (and handy for
 //! trying the pipeline without a video or a pose model).
 
-use crate::cleanup::Motion;
+use crate::cleanup::{two_bone_ik, Motion};
 use crate::landmarks::*;
-use crate::skeleton::Bone;
-use glam::DVec3;
+use crate::skeleton::{Bone, Skeleton, BONE_COUNT};
+use crate::solve::frame_from;
+use glam::{DQuat, DVec3};
 
 /// Project `motion` (internal space; the performer should be a few metres
 /// down -Z, in front of a camera at the origin looking along -Z) through a
@@ -72,4 +73,43 @@ pub fn landmarks_from_motion(motion: &Motion, width: u32, height: u32, fov_deg: 
         height,
         frames,
     }
+}
+
+/// A side-stepping walk whose stance foot is truly planted.
+pub fn planted_walk(n: usize, fps: f64) -> Motion {
+    use Bone::*;
+    let sk = Skeleton::default_adult();
+    let (l1, l2) = (sk.thigh(), sk.shin());
+    let ankle_h = -sk.contact_points[0][0].y;
+    let speed = 0.4; // m/s along +X
+    let period = 1.0;
+    let mut root = Vec::new();
+    let mut global = Vec::new();
+    for f in 0..n {
+        let t = f as f64 / fps;
+        let hips = DVec3::new(speed * t, 0.85 + 0.01 * (2.0 * std::f64::consts::TAU * t / period).cos(), -4.0);
+        let mut g = [DQuat::IDENTITY; BONE_COUNT];
+        for (side, (ub, lb, off)) in [(LeftUpperLeg, LeftLowerLeg, 0.1), (RightUpperLeg, RightLowerLeg, -0.1)].into_iter().enumerate() {
+            // Left foot is planted in the first half of each cycle, right in the second.
+            let shifted = t / period + if side == 0 { 0.0 } else { 0.5 };
+            let cycle = shifted.floor();
+            let phase = shifted - cycle;
+            let plant = speed * period * (cycle - if side == 0 { 0.0 } else { 0.5 }) + off + speed * period * 0.25;
+            let (x, lift) = if phase < 0.5 {
+                (plant, 0.0)
+            } else {
+                let s = (phase - 0.5) / 0.5;
+                let e = s * s * (3.0 - 2.0 * s);
+                (plant + speed * period * e, 0.08 * (std::f64::consts::PI * s).sin())
+            };
+            let ankle = DVec3::new(x, ankle_h + lift, -4.0);
+            let hip = hips + sk.offset[ub.idx()];
+            let (knee, ankle) = two_bone_ik(hip, hip + DVec3::new(0.0, -0.4, 0.2), ankle, l1, l2);
+            g[ub.idx()] = frame_from(-DVec3::Y, DVec3::Z, knee - hip, DVec3::Z).unwrap();
+            g[lb.idx()] = frame_from(-DVec3::Y, DVec3::Z, ankle - knee, DVec3::Z).unwrap();
+        }
+        root.push(hips);
+        global.push(g);
+    }
+    Motion { fps, skeleton: sk, root, global }
 }

@@ -32,6 +32,12 @@ enum Cmd {
         #[command(flatten)]
         solve: SolveArgs,
     },
+    /// No video needed: run the solver on a built-in synthetic side-stepping walk (4 s).
+    /// Useful as a smoke test and as a sample jm.ref/1 file.
+    Demo {
+        #[command(flatten)]
+        solve: SolveArgs,
+    },
     /// Landmarks JSON (jm-landmarks/1) -> jm.ref/1.
     Solve {
         landmarks: PathBuf,
@@ -113,6 +119,11 @@ fn main() -> ExitCode {
 fn real_main() -> Result<(), String> {
     match Cli::parse().cmd {
         Cmd::Solve { landmarks, solve } => run_solve(&landmarks, &solve),
+        Cmd::Demo { solve } => {
+            let truth = jm_mocap::synth::planted_walk(120, 30.0);
+            let doc = jm_mocap::synth::landmarks_from_motion(&truth, 1280, 720, 60.0);
+            solve_doc(&doc, &solve)
+        }
         Cmd::Video { video, start, end, python, extractor, model, solve } => {
             let extractor = extractor.unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("extract_landmarks.py"));
             if !extractor.is_file() {
@@ -142,6 +153,10 @@ fn real_main() -> Result<(), String> {
 fn run_solve(landmarks: &Path, a: &SolveArgs) -> Result<(), String> {
     let text = std::fs::read_to_string(landmarks).map_err(|e| format!("{}: {e}", landmarks.display()))?;
     let doc: LandmarkDoc = serde_json::from_str(&text).map_err(|e| format!("{}: {e}", landmarks.display()))?;
+    solve_doc(&doc, a)
+}
+
+fn solve_doc(doc: &LandmarkDoc, a: &SolveArgs) -> Result<(), String> {
     let mut o = Options { fps: a.fps, cutoff_hz: a.cutoff, fov_deg: a.fov, foot_lock: !a.no_foot_lock, face_forward: !a.keep_camera_facing, level_ground: !a.no_level, despike: !a.no_despike, repair_flips: !a.no_flip_repair, ..Options::default() };
     o.root_motion = match a.root {
         RootArg::Full => RootMotion::Full,
@@ -151,7 +166,7 @@ fn run_solve(landmarks: &Path, a: &SolveArgs) -> Result<(), String> {
     o.key.pos_tol_frac = a.key_tol;
     o.key.rot_tol_deg = a.key_rot_tol;
     o.key.max_keys = a.max_keys.max(2);
-    let s = jm_mocap::run(&doc, &o)?;
+    let s = jm_mocap::run(doc, &o)?;
 
     let name = a
         .name
