@@ -27,6 +27,7 @@ pub enum Stmt {
     Osc { sels: Vec<String>, dof: String, amp: f64, freq: f64, phase: f64, t0: Time, t1: Time },
     Wave { sel: String, dof: String, amp: f64, freq: f64, phase: f64, t0: Time, t1: Time },
     Mark { t: Time, name: String },
+    Physics { mass: f64, stiff: f64, loose: f64, helper: f64 },
     Ref { name: String, path: String },
     Layer { name: String, t0: Time, t1: Time, from: Time, speed: f64, gain: f64, contacts: bool },
 }
@@ -233,6 +234,20 @@ impl P {
                 }
                 if speed <= 0.0 { return Err("layer speed must be > 0".into()); }
                 Stmt::Layer { name, t0, t1, from, speed, gain, contacts }
+            }
+            "physics" => {
+                let d = crate::physics::Opts::default();
+                let (mut mass, mut stiff, mut loose, mut helper) = (d.mass, d.stiff, d.loose, d.helper);
+                while let Some(k) = self.peek_word().map(|s| s.to_string()) {
+                    self.i += 1;
+                    match k.as_str() {
+                        "mass" => mass = self.num("mass")?, "stiff" => stiff = self.num("stiff")?,
+                        "loose" => loose = self.num("loose")?, "helper" => helper = self.num("helper")?,
+                        _ => return Err(format!("unknown physics option '{k}' (mass, stiff, loose, helper)")),
+                    }
+                }
+                if !(mass > 0.0 && stiff > 0.0 && loose > 0.0 && (0.0..=1.0).contains(&helper)) { return Err("physics needs mass, stiff, loose > 0 and helper 0..1".into()); }
+                Stmt::Physics { mass, stiff, loose, helper }
             }
             "mark" => { let t = self.time()?; Stmt::Mark { t, name: self.word("marker name")? } }
             other => return Err(format!("unknown statement '{other}' (clip pose at contact step reach lag spring shake osc wave mark ref layer)")),
