@@ -1,107 +1,204 @@
 # Just Move
 
-Type a motion to your LLM ("feral roar") and get a finished animation on your rig in Blender.
-The LLM writes a short script in a motion language, one statement at a time, and after every
-statement the core answers with numbers: what moved, foot slide, floor penetration, reach gaps,
-joint limits, speed and balance. It works on humanoids (mapped automatically onto a canonical
-skeleton, so one script runs on many rigs) and on anything else (quadrupeds, tails, wings), which
-is driven through named bone chains.
+**Type a motion to your LLM. Get a finished animation on your rig in Blender.**
 
-- `core/`: the Rust core, binary `jm`: rig auto-mapping, the motion language, the compiler
-  (FK, IK, contacts, secondary motion), the checks, a CLI and an MCP server (`jm mcp`).
-- `blender/`: the Blender add-on bridge (thin Python): describes rigs, applies clips, renders.
-- `mocap/`: reference video to motion, as a fallback for motion that is easier to show than say.
-- [CONTRACT.md](CONTRACT.md): file formats and the protocol between the pieces.
-- [docs/LANGUAGE.md](docs/LANGUAGE.md): the motion language, written for the model.
-- [SHORTCUTS.md](SHORTCUTS.md): every stub, shortcut and untested path. Read this before trusting anything.
+"Feral roar." "Drunk stagger." "Startled animal." You say it, the model animates it. Just Move gives
+a language model what it needs to do that well: a short motion language, numbers back after every
+statement so it can see what it did wrong, pictures it can look at in a fifth of a second, and a
+Blender bridge that lands the result on your own rig.
 
-## Try the core without Blender
+It works on humanoids (Mixamo, Rigify, VRM, Unreal-style and unnamed skeletons are mapped
+automatically, so one script runs on all of them) and on anything else: quadrupeds, tails, wings and
+jaws are driven through named bone chains.
 
-    cd core && cargo build --release && cargo test
-    J=target/release/jm
-    $J rig_map tests/rigs/rig_xbot.json                  # how a real Mixamo export maps
-    $J compile ../examples/feral_roar.jm --rig tests/rigs/rig_xbot.json --out roar.clip.json --svg roar.svg
-    $J compile ../examples/creature_roar.jm --rig tests/rigs/rig_demo_wolf.json --svg wolf.svg
+![Feral roar on Cesium Man, drawn by the core with no Blender running](examples/renders/feral_roar_cesium_man_mesh.png)
 
-    $J new -s demo tests/rigs/rig_rigify.json           # or build a motion op by op
-    $J op -s demo 'clip wave fps 30 len 2s'
-    $J op -s demo 'at 0.6s { upper_arm.R raise 60; lower_arm.R bend 70 }'
-    $J look -s demo 0.6s
-    $J render -s demo --out wave.png                    # shaded contact sheet, no Blender, about 0.2 s
-    $J compile ../examples/feral_roar.jm --rig tests/rigs/rig_cesium_man.json \
-       --mesh tests/meshes/mesh_cesium_man.json --png roar.png   # same, on the real skinned mesh
+*The feral roar from `examples/feral_roar.jm`, rendered by the Rust core alone in 0.2 seconds.*
 
-![Feral roar on Cesium Man, drawn by the core with no Blender](examples/renders/feral_roar_cesium_man_mesh.png)
+> **Status: one day old.** It was built in a single sprint on 2026-12-11. The roar acceptance test
+> passes on six humanoid rigs and a synthetic wolf, and the Blender bridge reproduces the core's
+> poses to within micrometres on plain rigs. A lot is still rough. Every stub, shortcut and untested
+> path is written down in [SHORTCUTS.md](SHORTCUTS.md). Read it before you trust anything here.
 
-`jm help` prints the language reference; `jm` alone lists every command.
+## How it works
 
----
+```
+ you ── "feral roar" ──▶ your LLM
+                           │  writes the motion one statement at a time
+                           ▼
+                  core/  jm  (Rust)  ──▶ numeric report after every statement
+                           │         ──▶ shaded contact sheet, no Blender needed
+                           ▼  jm.clip/1
+                  blender/  bridge add-on  ──▶ keyframes on your rig, checked bone by bone
+                           ▲
+                  mocap/  video or BVH  ──▶ reference motion the model can layer in and edit
+```
 
-The text below describes the earlier lift-solver prototype. That code is not in this repository.
+| Part | What it is |
+| --- | --- |
+| [`core/`](core) | The Rust core, binary `jm`. Rig auto-mapping, the motion language, the compiler (FK, IK, contacts, steps, secondary motion), the checks, the software renderer, a CLI and an MCP server. |
+| [`blender/`](blender) | A thin Python add-on. Describes rigs, applies clips (through the animator's controls on Rigify), verifies the result, measures the real mesh, renders, snapshots for undo. It holds no motion logic. |
+| [`mocap/`](mocap) | The fallback for motion that is easier to show than to say. Turns a video or a BVH file into reference motion, key poses and a report. |
+| [`CONTRACT.md`](CONTRACT.md) | The file formats and the protocol between the three. |
+| [`docs/LANGUAGE.md`](docs/LANGUAGE.md) | The motion language, written for the model. `jm help` prints it. |
 
-# Just Move
+### The language
 
-Run Balance.cmd for the creature balance experiments or use Balance lab in Start.cmd. See [BALANCE.md](BALANCE.md) for controls, model limits, body definitions and benchmarks.
+Poses are named and build on each other, timing is keyed with easing, and feet stay put because
+you say so. This is the middle of the roar:
 
-# Just Move | Lift study
+```
+clip feral_roar fps 30 len 3.2s base stand
+pose ready : stand { upper_leg spread 9 twist 14; root up -0.015 }
+pose roar : ready {
+  root up -0.06 fwd 0.045
+  torso bend -27; neck bend -16; head bend -28
+  upper_arm raise -34 swing -32 twist -35; lower_arm bend 62 twist -45
+  fingers curl 38 spread 26
+  jaw open 36
+}
+```
 
-Watch JustMove.mp4 or open output/JustMove.blend and press Space. The three examples run in real time. The faster takes hold on their last pose. Light and heavy project files are in their own folders.
+Joint values are degrees from a T-pose and mean the same thing on every rig. On a creature you
+write `chain:tail bend 20` or `chain:fore.L[1] bend -30` instead.
 
-## Compare two skeletons
+### The feedback loop
 
-Select the 15 kg Atlas and Reach takes in the player to review the same lift. Choose a rig above the mass slider before generating a new take. Existing motions without a rig field use Atlas. In JSON, set "rig" to "Atlas" or "Reach". To bake the second example from scratch, run python move.py reach.json --out reach_test --bake.
+Every statement answers in about 9 milliseconds with a report of roughly 100 tokens:
 
-| Rig | Shin | Thigh | Upper arm | Forearm |
-| --- | ---: | ---: | ---: | ---: |
-| Atlas | 435 mm | 435 mm | 345 mm | 345 mm |
-| Reach | 405 mm | 465 mm | 360 mm | 390 mm |
+```
+ok #2 at 0.6s { upper_arm.R raise 60; lower_arm.R bend 70 } | wave 61f@30.0 2.0s
+delta: 24 bones f1-60, max rot 141.4deg lower_arm.R @f18, max pos 1.068m little_distal.R @f18
+slide: foot.L 0.0m foot.R 0.0m | pen: 0 | gaps: 0
+limits: 0
+vel: 339.0deg/s upper_arm.R @f10 | com: margin 0.035m @f0
+warn: none
+```
 
-The solver recomputes posture and joint angles for the selected lengths while keeping the box trajectory, timing and contact targets fixed. Both profiles share standing hip height, torso geometry, segment masses and foot placement.
+That is what moved, foot slide, floor penetration, reach gaps, joint limits, peak speed and balance.
+A statement that fails changes nothing. `look` gives joint positions as numbers, `render` gives a
+picture, and `undo`, `checkpoint` and `rollback` make experiments cheap.
 
-## Make a take
-On Windows, double-click Start.cmd in the active project folder. The newest take loops automatically. Choose a saved take, or adjust the sliders and click Generate preview. Every preview is saved in takes under this project. No Blender startup is needed to review a solver motion.
+## Quick start
 
-Space toggles playback. Left and right step one frame. Scrub with the timeline, drag horizontally to rotate, and click the speed button to cycle through full, half and quarter speed. The player draws a simplified projection of joint coordinates. Open in Blender bakes once and then opens the saved scene for editing. Changes made inside Blender are visible there only. Load motion file reads a motion.json generated by this engine.
+### 1. The core alone (no Blender)
 
-Requires Python 3.10+ with Tk. Blender on PATH is needed for baking. Tested with Python 3.14 and Blender 5.2.1 on Windows x64. No pip packages or API keys. The included solve.exe was built from src/main.rs using stable Rust 1.100.1. The C++ reference implementation in legacy is unused.
+You need [Rust](https://rustup.rs).
 
-In Blender, select Atlas or Reach and switch to Pose Mode to edit the action. Toggle overlays to see bones. The torso drives the hips. Feet and hands have their own rotations. Payload has separate location keys. Use the timeline markers to locate contact phases. Save edits under a different name before rerunning a CLI bake into the same directory.
+```sh
+cd core && cargo build --release && cargo test
+J=target/release/jm
 
-## Direct from an agent
-Give the model this instruction.
+$J rig_map tests/rigs/rig_xbot.json        # how a real Mixamo export maps
 
-> Return a JSON object describing a two-handed lift from floor to table. Set action to lift. mass_kg is a number from 0.1 to 35, table_m from 0.52 to 0.85, start_m from 0.33 to 0.43. Use SI units. Defaults are 15, 0.68 and 0.42. Report unsupported requests instead of approximating them.
+# compile the roar for a rig, write the clip and a shaded contact sheet
+$J compile ../examples/feral_roar.jm --rig tests/rigs/rig_cesium_man.json \
+   --mesh tests/meshes/mesh_cesium_man.json --out roar.clip.json --png roar.png
 
-Save that object as lift.json. Run the following commands from the project directory.
+# a creature, driven through chains only
+$J compile ../examples/creature_roar.jm --rig tests/rigs/rig_demo_wolf.json --png wolf.png
 
-    python move.py lift.json --out take01 --bake
-    python move.py light.json --out take02 --preview
-    python test_move.py
+# or build a motion the way a model does, one statement at a time
+$J new -s demo tests/rigs/rig_rigify.json
+$J op -s demo 'clip wave fps 30 len 2s'
+$J op -s demo 'at 0.6s { upper_arm.R raise 60; lower_arm.R bend 70 }'
+$J look -s demo 0.6s
+$J render -s demo --out wave.png
+```
 
-Omit --bake for an offline solve returning metrics and motion.json. Preview also produces PNGs. Use a fresh output directory per take. The CLI overwrites outputs of the same name. Invalid inputs exit nonzero. The motion file contains [forward, up] coordinates in metres, normalized grip and load, and projected centre of mass in metres. Blender uses +X forward, Z up, mirrored sides in Y. The report checks ankle and palm positions on the baked rig at whole frames.
+### 2. Give it to your LLM
 
-Optional local chat server with JSON response support, on 127.0.0.1 only. Start the server separately. Override --port 8080 and --model local as needed. This path was tested using a simulated response. Only the prompt and task instructions go to the endpoint. The model cannot supply executable scripts, filenames or commands.
+`jm mcp` is an MCP server over stdio. Add it to any MCP client:
 
-    python move.py --prompt "Lift a 10 kg box onto a 75 cm table" --out take03 --bake
+```json
+{ "mcpServers": { "just-move": { "command": "/path/to/just_move/core/target/release/jm", "args": ["mcp"] } } }
+```
 
-## Engineering notes
-Run Build.cmd to test and rebuild offline on Windows with the Rust MSVC toolchain. Run python test_review.py for the player smoke test. On Linux use cargo build --release --offline and copy target/release/solve to the project root. Linux is untested.
+The model should call `jm_help` first. It returns the whole language reference. `jm_render` returns
+the image itself, so the model can see its own work. Any agent with a shell can use the CLI
+instead; the commands are the same.
 
-The solver uses a 72 kg segment model, a fixed support interval [-0.09,0.21] m, prescribed box path, mass-dependent timing and a penalty for leaning under load. It searches for hip and torso poses, smooths them, then solves two-link arms and legs analytically. A static margin is the smallest horizontal distance from projected combined mass to either end of the feet. It is a balance estimate, not a guarantee of dynamic stability. Knee clearance uses a spherical knee and box bounds. Grip error measures the palm centres relative to the intended side offsets.
+### 3. On your rig in Blender
 
-This is a symmetric, planar approximation on a purpose-built articulated robot. It has no torque simulation, friction model, full-body collision checking, finger grasp, arbitrary rig import or general movement synthesis. The mass range is a demo setting, not a strength estimate. The retargeting tests cover two built-in skeletons. Dynamic control remains future work.
+Blender 4.2 or newer. Install the `blender/justmove_bridge` folder as an add-on, open the sidebar in
+the 3D viewport, tab **Just Move**, and press **Start bridge**. Or run it headless:
 
-## Compare a take with recorded joint centres
+```sh
+blender -b character.blend --python blender/headless.py -- --port 9877
+```
 
-Open Start.cmd, select a generated take, click Compare and choose another motion.json or a CSV. For a quick software demo select Heavy and open light/motion.json. Both are generated. The new window shows reference, generated and overlay views with playback and a frame slider. The graph tracks the mean distance across six joints, expressed as a percentage of each skeleton's median leg length after normalization. It is a discrepancy measure, not a realism score.
+Then, from the core:
 
-For recorded data export one side of the body as sagittal joint centres with this header:
+```sh
+$J host_rig -s roar            # read the rig from Blender and map it
+$J host_mesh -s roar           # optional, once: fetch the mesh so `render` draws the real character
+$J op -s roar '...'            # author the motion
+$J host_apply -s roar          # bake keyframes; the bridge checks every bone against the core
+$J host_render -s roar --times 0s,1s
+```
 
-    time,ankle_x,ankle_z,knee_x,knee_z,hip_x,hip_z,shoulder_x,shoulder_z,elbow_x,elbow_z,wrist_x,wrist_z
+More in [blender/README.md](blender/README.md).
 
-Use increasing seconds, X forward and Z up, consistent length units, no missing samples. Trim both clips to corresponding start and end events. Initial ankle translation is removed, subsequent foot movement is preserved. The reference is linearly interpolated by fraction of clip duration. Different event timing and body proportions can affect errors. Raw C3D markers require conversion to joint centres first. Run python -m unittest test_compare to check the importer and viewer.
+### 4. From a video or mocap file
 
-Compare CMU pickup attempts to fetch CMU Graphics Lab trial 115_01 once, or reads references/115_01.c3d locally. Experimental short Intel C3D reader assumes Z-up, initial pelvic heading and right-side markers. RASI and other surface markers approximate joint locations. This is a box pickup with unverified mass and timing, so compare the pickup visually only. Whole-clip errors against a floor-to-table take are not a matched benchmark. Source https://mocap.cs.cmu.edu/ (CMU Graphics Lab Motion Capture Database, NSF EIA-0196217).
-#   j u s t _ m o v e 
- 
- 
+```sh
+cd mocap && cargo build --release
+pip install mediapipe opencv-python-headless
+target/release/jm-mocap video roar.mp4 -o out/roar.json --start 2.0 --end 5.5
+target/release/jm-mocap bvh walk.bvh -o out/walk.json
+```
+
+In a script, `ref r from "out/roar.json"` and `layer r 0s..3s contacts` bring it in. Keys written
+on top act as offsets, so the model can edit a capture instead of treating it as a black box. More
+in [mocap/README.md](mocap/README.md).
+
+## How fast is it
+
+Measured on 2026-12-11 on a 4-core cloud machine with no GPU, one run each.
+
+| Step | Time |
+| --- | --- |
+| Map a rig | 3 ms |
+| One statement with its report | 9 ms average, 12 ms worst (Rigify, 160 bones) |
+| Compile the whole roar and export the clip | 5 to 9 ms |
+| Contact sheet without Blender, 6 frames by 3 views at 256 px | 0.15 s mannequin, 0.22 s real mesh |
+| Same at 512 px | 0.66 to 0.74 s |
+| Blender start with a character loaded | 0.5 to 0.75 s |
+| Apply the 97-frame roar in Blender | 0.04 to 0.14 s on plain rigs, 24 to 30 s on Rigify |
+| Blender render of the same sheet (Cycles on CPU) | 2.1 to 3.5 s at 256 px, 6.6 to 8.9 s at 512 px |
+
+From prompt to finished motion took about 2 minutes in two cold tests, where a fresh model was given
+only the binary and `jm help` and made 8 to 12 tool calls. Almost all of that is the model thinking.
+
+## What has been tested
+
+- **Mapping:** Mixamo Xbot, Rigify, Seed-san (VRM) and Cesium Man from real Blender exports, plus
+  three synthetic rigs. All humanoids map completely. The synthetic wolf maps to named chains.
+- **The roar:** zero foot slide, penetration and reach gaps on all six humanoid rigs and on the wolf.
+- **In Blender:** the core's clips land within 0.000001 to 0.000006 m on plain rigs and 0.0006 m on
+  Rigify, measured by the bridge.
+- **Cold tests:** two fresh models each wrote a motion from the help text alone
+  ([examples/cold_tests](examples/cold_tests)).
+- `cargo test` in `core/` runs 14 tests. `python blender/tests/run_tests.py` runs the bridge on all rigs.
+
+## Honest limits
+
+The full list is [SHORTCUTS.md](SHORTCUTS.md), one table per part. The ones that matter most:
+
+- **The creature path has only seen a synthetic wolf.** No real quadruped rig has been tested.
+- **The example motions were written by the model that built the tool.** Quality on arbitrary
+  prompts and with other models is unproven beyond the two cold tests.
+- **Rigify is slow and not exact.** Applying a clip takes 24 to 30 seconds, and finger bases are
+  still up to about 12 degrees off.
+- **The core checks joints, not skin.** A clean report does not guarantee clean feet: one test motion
+  sank its soles 3 cm into the floor on the real mesh. The bridge's `mesh.measure` catches this.
+- **The built-in renderer is for judging poses.** Flat grey shading, no materials, no perspective.
+  It has been tested on one real mesh, and `host_mesh` has not yet been run against a live bridge.
+- **Secondary motion is signal processing** (springs, overshoot, shake), not physics.
+- **The MCP server has only been tested by piping JSON into it**, not with a real client.
+- **Video capture is single-camera pose estimation**, with the noise that implies.
+
+## Licence
+
+To be decided. Cesium Man (`core/tests/meshes`, `blender/tests/fixtures`) is © Cesium, CC BY 4.0;
+other test rigs and their terms are listed in [blender/RIGS.md](blender/RIGS.md).
