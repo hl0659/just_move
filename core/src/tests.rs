@@ -518,3 +518,44 @@ fn a_jaw_under_the_head_is_its_own_chain() {
     assert_eq!(holder.1, vec!["mandible".to_string()], "mandible ended up inside chain {} = {:?}", holder.0, holder.1);
     assert!(prof.chains.values().any(|v| v.contains(&"throat_01".to_string()) && v.contains(&"skull".to_string())), "the throat chain should still reach the skull: {:?}", prof.chains);
 }
+
+/// A stomp: `peak` moves the top of a step's arc late in the range, and the drop after it speeds up
+/// like a fall, so the foot rises slowly, hangs, and hits the floor fast.
+#[test]
+fn step_peak_gives_a_slow_lift_and_a_fast_slam() {
+    let s = solver("xbot");
+    let src = |opt: &str| format!("clip stomp fps 30 len 2s\ncontact foot.L 0s..2s rest\ncontact foot.R 0s..0.5s rest\nstep foot.R 0.5s..1.5s by (0 0) lift 0.2{opt}\ncontact foot.R 1.5s..2s");
+    let h = s.rig.height;
+    let z = |c: &Compiled, f: usize| pos(&s, c, f, "foot.R").z;
+    for (opt, want_top) in [("", 30usize), (" peak 0.8", 39)] {
+        let c = build(&s, &src(opt));
+        let top = (15..=45).max_by(|a, b| z(&c, *a).partial_cmp(&z(&c, *b)).unwrap()).unwrap();
+        assert!((top as i64 - want_top as i64).abs() <= 1, "{opt:?}: top of the arc at f{top}, want about f{want_top}");
+        assert!(z(&c, top) > z(&c, 15) + 0.18 * h, "{opt:?}: the foot should lift about 0.2 of height");
+    }
+    let c = build(&s, &src(" peak 0.8"));
+    let up = z(&c, 16) - z(&c, 15);
+    let down = z(&c, 44) - z(&c, 45);
+    assert!(down > 2.0 * up, "the last frame of the drop ({down:.4}) should be much faster than the first of the lift ({up:.4})");
+    let r = checks::analyse(&s, &c, None, "test");
+    for sl in r["checks"]["foot_slide_m"].as_array().unwrap() { assert!(sl["max"].as_f64().unwrap() < 0.002, "slide {sl}"); }
+    assert!(lang::parse("clip t fps 30 len 1s\nstep foot.R 0s..1s by (0 0) peak 1.2").is_err(), "peak must be inside the range");
+}
+
+/// The report says when planted legs are folded short of standing, so a script that drops only the
+/// hips (the hind legs crouch, the front ones don't) is caught from numbers, not only from a render.
+#[test]
+fn report_flags_legs_folded_into_a_crouch() {
+    let s = solver("demo_wolf");
+    let base = "clip c fps 30 len 2s base tpose\ncontact chain:fore.L 0s..2s rest\ncontact chain:fore.R 0s..2s rest\ncontact chain:rear.L 0s..2s rest\ncontact chain:rear.R 0s..2s rest\n";
+    let stand = build(&s, &format!("{base}at 1s {{ chain:tail bend 10 }}"));
+    let r = checks::analyse(&s, &stand, None, "t");
+    assert!(r["checks"]["crouch"].as_array().unwrap().is_empty(), "standing legs flagged: {}", r["checks"]["crouch"]);
+    assert!(checks::text(&r).contains("crouch: none"), "{}", checks::text(&r));
+    let c = build(&s, &format!("{base}at 1s {{ root up -0.12 }}"));
+    let r = checks::analyse(&s, &c, None, "t");
+    let cr = r["checks"]["crouch"].as_array().unwrap();
+    let rear = cr.iter().find(|x| x["effector"] == "chain:rear.L").expect("the rear legs fold");
+    assert!(rear["min_pct"].as_f64().unwrap() < 85.0 && (rear["frame"].as_i64().unwrap() - 30).abs() <= 1, "{rear}");
+    assert!(checks::text(&r).contains("chain:rear.L"), "{}", checks::text(&r));
+}

@@ -42,7 +42,7 @@ pose      = "pose" NAME [":" PARENT] "{" { assign (";" | newline) } "}"
 assign    = SELECTOR VALUE NUM { VALUE NUM }
 at        = "at" TIME (NAME | "{" assigns "}") ["ease" EASE] ["overshoot" NUM] ["settle" TIME] ["only" SELECTORS]
 contact   = "contact" EFFECTOR RANGE ["rest"]
-step      = "step" EFFECTOR RANGE "by" "(" LEFT FWD ")" ["lift" LENGTH]
+step      = "step" EFFECTOR RANGE "by" "(" LEFT FWD ")" ["lift" LENGTH] ["peak" SHARE]
 reach     = "reach" EFFECTOR RANGE "to" [ANCHOR "+"] "(" LEFT FWD UP ")" ["blend" TIME]
 lag       = "lag" SELECTORS TIME ["step"]
 spring    = "spring" SELECTORS ["f" HZ] ["z" DAMPING]
@@ -161,6 +161,12 @@ each side of it and move `root` over the same time:
 contact foot.L 0s..1s rest;  step foot.L 1s..1.3s by (0.15 0);  contact foot.L 1.3s..4s
 ```
 
+The arc is symmetric unless you give `peak`: `peak 0.8` puts the top of the arc at 80% of the step's
+time, the rise eases out, and the drop after it speeds up like a falling weight, fastest at the floor.
+That is a stomp: `step foot.R 0.4s..1.4s by (0 0.03) lift 0.2 peak 0.8`. Key the body's drop on the
+landing frame or just after it, not before: a body that bottoms out while the foot is still in the air
+reads as weightless.
+
 **reach** sends an effector to a point: `reach hand.L 1s..1.5s to head+(0.05 0.1 0)` (offset is
 left, forward, up from the anchor bone) or `to (0.2 0.3 1.0)` measured from the floor point under the root bone's **rest** position (not
 its animated one). `look` prints positions relative to the rig's origin, which can differ. The
@@ -181,6 +187,7 @@ bones it covers; your own values then act as offsets on top of it. `gain 1.3` ex
 ok #12 at 0.98s roar ease snap overshoot 0.14 | feral_roar 97f@30 3.2s
 delta: 54 bones f22-70, max rot 96deg upper_arm.L @f29, max pos 0.61m hand.L @f29
 slide: foot.L 0.0m foot.R 0.0m | pen: 0 | gaps: 0
+crouch: none (planted legs shorter than 90% of standing)
 limits: 1 (jaw.open 41.2 vs 40.0 @f33)
 vel: 1022deg/s upper_arm.L @f23 | com: margin 0.032m @f32
 hits: hand.Lxhand.R 0.042m @f18
@@ -194,6 +201,9 @@ warn: none
 - **slide**: how far a planted foot or pinned chain drifts along the floor. Should be about 0.
 - **pen**: deepest any joint goes below the floor, compared with the rest pose.
 - **gaps**: a pinned or reaching limb that cannot get there (too far). Lower the root or move less.
+- **crouch**: planted legs whose hip-to-ankle distance falls below 90% of standing, at the worst
+  frame. 80% is a clear crouch. Lowering `root` folds every planted leg, so a creature whose hips
+  drop while its shoulders stay up crouches only at the back: check this line matches the intent.
 - **limits**: joint values outside a normal human range (humanoid bones only). A warning, not a ban.
 - **vel**: fastest joint. Above roughly 1500 deg/s is a snap or a pop; check that frame.
 - **com**: distance from the centre of mass to the edge of the feet's support area, at the worst

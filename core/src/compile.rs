@@ -386,7 +386,7 @@ pub fn load_ref(path: &std::path::Path) -> Result<RefData, String> {
 struct LayerC { data: std::rc::Rc<RefData>, t0: f64, t1: f64, from: f64, speed: f64, gain: f64, scale: f64 }
 
 #[derive(Clone)]
-enum Goal { Pin { rest: bool }, Step { off: DVec3, lift: f64 }, Reach { anchor: Option<usize>, off: DVec3 } }
+enum Goal { Pin { rest: bool }, Step { off: DVec3, lift: f64, peak: Option<f64> }, Reach { anchor: Option<usize>, off: DVec3 } }
 #[derive(Clone)]
 struct Interval { t0: f64, t1: f64, goal: Goal, blend: f64, p0: DVec3, p1: DVec3, joined_prev: bool, joined_next: bool }
 impl Interval {
@@ -394,7 +394,17 @@ impl Interval {
     /// Where a pinned or stepping effector should be at time t.
     fn at(&self, t: f64) -> DVec3 {
         match &self.goal {
-            Goal::Step { lift, .. } => { let u = ((t - self.t0) / (self.t1 - self.t0)).clamp(0.0, 1.0); let e = u * u * (3.0 - 2.0 * u); self.p0.lerp(self.p1, e) + DVec3::Z * *lift * (std::f64::consts::PI * u).sin() }
+            Goal::Step { lift, peak, .. } => {
+                let u = ((t - self.t0) / (self.t1 - self.t0)).clamp(0.0, 1.0);
+                let e = u * u * (3.0 - 2.0 * u);
+                let h = match peak {
+                    // symmetric arc
+                    None => (std::f64::consts::PI * u).sin(),
+                    // rise easing out to the top at `p`, then fall like a dropped weight (fastest at the floor)
+                    Some(p) => if u <= *p { (std::f64::consts::FRAC_PI_2 * u / p).sin() } else { let v = (u - p) / (1.0 - p); 1.0 - v * v },
+                };
+                self.p0.lerp(self.p1, e) + DVec3::Z * *lift * h
+            }
             _ => self.p0,
         }
     }
@@ -508,6 +518,7 @@ pub struct Frame {
     pub heads: Vec<DVec3>,  // posed head per rig bone
     pub root_off: DVec3,
     pub ik: Vec<(String, f64, f64)>, // effector, weight, unreachable residual (m)
+    pub legs: Vec<(String, f64)>,    // planted leg: hip-to-ankle distance as a share of its rest length
 }
 
 pub struct ContactOut { pub effector: String, pub bone: String, pub start: usize, pub end: usize }
@@ -637,9 +648,9 @@ impl Solver {
                             // offsets are given as (left, forward, up)
                             Interval::new(t0, t1, Goal::Reach { anchor: a, off: DVec3::new(m(&off[0]), -m(&off[1]), m(&off[2])) }, blend.map_or(0.15, |b| b.secs(fps)))
                         }
-                        Stmt::Step { by, lift, .. } => {
+                        Stmt::Step { by, lift, peak, .. } => {
                             let m = |l: &Len| if l.meters { l.v } else { l.v * self.rig.height };
-                            Interval::new(t0, t1, Goal::Step { off: DVec3::new(m(&by[0]), -m(&by[1]), 0.0), lift: m(lift) }, 0.1)
+                            Interval::new(t0, t1, Goal::Step { off: DVec3::new(m(&by[0]), -m(&by[1]), 0.0), lift: m(lift), peak: *peak }, 0.1)
                         }
                         Stmt::Contact { rest, .. } => { contacts.push(ContactOut { effector: eff.clone(), bone: self.rig.bones[end_bone].name.clone(), start: frame_of(t0), end: frame_of(t1) }); Interval::new(t0, t1, Goal::Pin { rest: *rest }, 0.1) }
                         _ => unreachable!(),
@@ -853,6 +864,7 @@ impl Solver {
             let heads = &fk_all[f].1;
             let mut over: Vec<Option<DQuat>> = vec![None; nd];
             let mut ik = vec![];
+            let mut legs = vec![];
             for e in &effs {
                 let Some(iv) = e.intervals.iter().rev().find(|iv| t >= iv.t0 - 1e-9 && t <= iv.t1 + 1e-9) else { continue };
                 let mut wgt: f64 = 1.0;
@@ -876,6 +888,10 @@ impl Solver {
                         let hint = if *foot { self.canon.get("hips").map_or(DQuat::IDENTITY, |&h| wfk[h]) * DVec3::new(0.0, -1.0, 0.0) }
                             else { DVec3::new(0.0, 1.0, -0.4).normalize() };
                         let (a, b, resid) = two_bone(heads[ub], heads[lb], heads[eb], target, hint);
+                        if *foot && !matches!(iv.goal, Goal::Reach { .. }) {
+                            let rest = (self.rig.bones[eb].head - self.rig.bones[ub].head).length();
+                            if rest > 1e-6 { legs.push((e.name.clone(), ((target - heads[ub]).length() / rest).min(1.0))); }
+                        }
                         over[*upper] = Some((a * wfk[*upper]).normalize());
                         over[*lower] = Some((b * a * wfk[*lower]).normalize());
                         over[*end] = Some(wfk[*end].slerp(orient, wgt));
@@ -898,6 +914,10 @@ impl Solver {
                             let goal_head = heads[lb].lerp(goal_head, wgt);
                             let hs: Vec<DVec3> = bones.iter().map(|&d| heads[self.driven[d].bone]).collect();
                             let (m, r) = shape_ik(&hs, goal_head).unwrap_or_else(|| fabrik(&hs, goal_head));
+                            if *ground && !matches!(iv.goal, Goal::Reach { .. }) {
+                                let rest = (self.rig.bones[lb].head - self.rig.bones[self.driven[bones[0]].bone].head).length();
+                                if rest > 1e-6 { legs.push((e.name.clone(), ((goal_head - hs[0]).length() / rest).min(1.0))); }
+                            }
                             over[*bones.last().unwrap()] = Some(wfk[*bones.last().unwrap()].slerp(end_orient, wgt));
                             (r, m)
                         } else {
@@ -923,7 +943,7 @@ impl Solver {
                 }
             }
             let (wr, hr) = self.fk(&w, roots[f]);
-            frames.push(Frame { w: wr, heads: hr, root_off: roots[f], ik });
+            frames.push(Frame { w: wr, heads: hr, root_off: roots[f], ik, legs });
         }
         let mut seen = BTreeSet::new();
         warnings.retain(|w| seen.insert(w.clone()));

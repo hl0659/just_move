@@ -298,7 +298,7 @@ warn: none
 JSON fields: `ok`, `op`, `error`, `clip {name, frames, fps, seconds}`,
 `delta {bones, frame_range, max_rot_deg {value, bone, frame}, max_pos_m {...}}`,
 `checks {foot_slide_m [{effector, max, frame}], penetration_m {max, point, frame},
-contact_gaps [{effector, max_m, frame}], joint_limits [{bone, dof, value, limit, frame}],
+contact_gaps [{effector, max_m, frame}], crouch [{effector, min_pct, frame}], joint_limits [{bone, dof, value, limit, frame}],
 max_ang_vel {deg_s, bone, frame}, com_margin_m {min, frame}, self_hits [{a, b, depth_m, frame}]}`,
 `warnings [text]`.
 
@@ -345,4 +345,5 @@ that `jm render` needs no Blender.
   - Section 9: report also carries `joint_limit_count` and `airborne_frames`.
 - v1.2 (2026-12-11), additive: section 10, `jm.mesh/1`, bridge method `mesh.export`, core `render`.
 - v1.3 (2026-12-11), additive: profile `facing` ("-Y" default, "+Y" turned inside the core, section 1);
-  `render.views` takes `facing`; bridge method `render.video` (MP4 of a frame range) and core `host_video`.
+  `render.views` takes `facing`; bridge method `render.video` (MP4 of a frame range) and core `host_video`;
+  `step ... peak SHARE` (section 8); report `checks.crouch` (section 9).
