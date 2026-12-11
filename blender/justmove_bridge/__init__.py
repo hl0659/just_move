@@ -58,6 +58,32 @@ class JM_OT_undo(bpy.types.Operator):
         return {'FINISHED'}
 
 
+class JM_OT_preview_video(bpy.types.Operator):
+    bl_idname = "justmove.preview_video"
+    bl_label = "Render MP4 preview"
+    bl_description = ("Render the scene's frame range of the active armature to an MP4 (clay, fixed framing, "
+                      "views side by side) next to the .blend file. Blender is busy until it finishes")
+
+    facing: bpy.props.EnumProperty(name="Character faces", items=[("-Y", "-Y", "Blender's front view shows the face"),
+                                                                ("+Y", "+Y", "Blender's back view shows the face")],
+                                   default="-Y")
+    size: bpy.props.IntProperty(name="Size", default=384, min=128, max=1024)
+
+    def execute(self, context):
+        import os
+        try:
+            arm = rig.get_armature(None)
+            base = bpy.path.abspath("//") if bpy.data.filepath else None
+            name = (bpy.path.display_name_from_filepath(bpy.data.filepath) if bpy.data.filepath else "untitled") + "_jm_preview.mp4"
+            out = os.path.join(base, name) if base else None
+            res = render.render_video(arm, size=self.size, facing=self.facing, out_path=out)
+        except Exception as e:  # noqa: BLE001 - shown to the user
+            self.report({'ERROR'}, f"Preview failed: {e}")
+            return {'CANCELLED'}
+        self.report({'INFO'}, f"Wrote {res['path']} ({res['frames']} frames, {res['seconds']} s)")
+        return {'FINISHED'}
+
+
 class JM_PT_panel(bpy.types.Panel):
     bl_label = "Just Move"
     bl_idname = "JM_PT_panel"
@@ -73,9 +99,10 @@ class JM_PT_panel(bpy.types.Panel):
         else:
             col.operator("justmove.start", icon='PLAY')
         col.operator("justmove.restore", icon='LOOP_BACK')
+        col.operator("justmove.preview_video", icon='FILE_MOVIE')
 
 
-_classes = (JM_OT_start, JM_OT_stop, JM_OT_undo, JM_PT_panel)
+_classes = (JM_OT_start, JM_OT_stop, JM_OT_undo, JM_OT_preview_video, JM_PT_panel)
 
 
 def register():

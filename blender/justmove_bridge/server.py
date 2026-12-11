@@ -49,7 +49,15 @@ def m_render_views(p):
                                size=p.get("size", 512), sheet=p.get("sheet", True),
                                engine=p.get("engine", "auto"), out_dir=p.get("out_dir"),
                                shading=p.get("shading", "clay"), samples=p.get("samples", 8),
-                               sheet_format=p.get("sheet_format", "png"))
+                               sheet_format=p.get("sheet_format", "png"), facing=p.get("facing", "-Y"))
+
+
+def m_render_video(p):
+    return render.render_video(_arm(p), frame_start=p.get("frame_start"), frame_end=p.get("frame_end"),
+                               views=p.get("views"), size=p.get("size", 384), engine=p.get("engine", "auto"),
+                               out_path=p.get("out_path"), shading=p.get("shading", "clay"),
+                               samples=p.get("samples", 8), facing=p.get("facing", "-Y"),
+                               step=p.get("step", 1))
 
 
 def m_pose_readback(p):
@@ -113,6 +121,7 @@ METHODS = {
     "rig.describe": m_rig_describe,
     "clip.apply": m_clip_apply,
     "render.views": m_render_views,
+    "render.video": m_render_video,
     "pose.readback": m_pose_readback,
     # bridge extensions (not in CONTRACT.md v1)
     "mesh.measure": m_mesh_measure,
