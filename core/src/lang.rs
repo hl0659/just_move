@@ -1,0 +1,251 @@
+//! Motion language: tokenizer, parser and AST. Grammar is documented in docs/LANGUAGE.md.
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Time { Sec(f64), Frame(f64) }
+impl Time { pub fn secs(self, fps: f64) -> f64 { match self { Time::Sec(s) => s, Time::Frame(f) => f / fps } } }
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Len { pub v: f64, pub meters: bool }
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Assign { pub sel: String, pub vals: Vec<(String, Len)> }
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum PoseRef { Name(String), Inline(Vec<Assign>) }
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Stmt {
+    Clip { name: String, fps: f64, len: Time, base: String },
+    Pose { name: String, parent: Option<String>, assigns: Vec<Assign> },
+    At { t: Time, pose: PoseRef, ease: String, overshoot: f64, settle: Option<Time>, only: Option<Vec<String>> },
+    Contact { eff: String, t0: Time, t1: Time },
+    Reach { eff: String, t0: Time, t1: Time, anchor: Option<String>, off: [Len; 3], blend: Option<Time> },
+    Lag { sels: Vec<String>, t: Time, step: bool },
+    Spring { sels: Vec<String>, f: f64, z: f64 },
+    Shake { sels: Vec<String>, dof: String, amp: f64, freq: f64, t0: Time, t1: Time, seed: u64 },
+    Osc { sels: Vec<String>, dof: String, amp: f64, freq: f64, phase: f64, t0: Time, t1: Time },
+    Wave { sel: String, dof: String, amp: f64, freq: f64, phase: f64, t0: Time, t1: Time },
+    Mark { t: Time, name: String },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum Tok { W(String), LB, RB, LP, RP, Sep }
+
+fn tokenize(src: &str) -> Vec<Tok> {
+    let mut out = vec![];
+    for line in src.lines() {
+        let line = line.split('#').next().unwrap_or("");
+        let mut cur = String::new();
+        let flush = |cur: &mut String, out: &mut Vec<Tok>| { if !cur.is_empty() { out.push(Tok::W(std::mem::take(cur))); } };
+        for c in line.chars() {
+            match c {
+                '{' => { flush(&mut cur, &mut out); out.push(Tok::LB) }
+                '}' => { flush(&mut cur, &mut out); out.push(Tok::RB) }
+                '(' => { flush(&mut cur, &mut out); out.push(Tok::LP) }
+                ')' => { flush(&mut cur, &mut out); out.push(Tok::RP) }
+                ';' => { flush(&mut cur, &mut out); out.push(Tok::Sep) }
+                c if c.is_whitespace() => flush(&mut cur, &mut out),
+                c => cur.push(c),
+            }
+        }
+        flush(&mut cur, &mut out);
+        out.push(Tok::Sep);
+    }
+    out
+}
+
+struct P { t: Vec<Tok>, i: usize }
+
+impl P {
+    fn peek(&self) -> Option<&Tok> { self.t.get(self.i) }
+    fn word(&mut self, what: &str) -> Result<String, String> {
+        match self.t.get(self.i) { Some(Tok::W(w)) => { self.i += 1; Ok(w.clone()) } other => Err(format!("expected {what}, found {}", show(other))) }
+    }
+    fn peek_word(&self) -> Option<&str> { match self.peek() { Some(Tok::W(w)) => Some(w.as_str()), _ => None } }
+    fn eat_word(&mut self, w: &str) -> bool { if self.peek_word() == Some(w) { self.i += 1; true } else { false } }
+    fn expect_word(&mut self, w: &str) -> Result<(), String> { if self.eat_word(w) { Ok(()) } else { Err(format!("expected '{w}', found {}", show(self.peek()))) } }
+    fn num(&mut self, what: &str) -> Result<f64, String> {
+        let w = self.word(what)?;
+        w.parse::<f64>().map_err(|_| format!("expected a number for {what}, found '{w}'"))
+    }
+    fn len(&mut self, what: &str) -> Result<Len, String> { let w = self.word(what)?; parse_len(&w).ok_or(format!("expected a number for {what}, found '{w}'")) }
+    fn time(&mut self) -> Result<Time, String> { let w = self.word("a time like 0.5s or 12f")?; parse_time(&w) }
+    fn range(&mut self) -> Result<(Time, Time), String> {
+        let w = self.word("a time range like 0.5s..1.2s")?;
+        let (a, b) = w.split_once("..").ok_or(format!("expected a time range like 0.5s..1.2s, found '{w}'"))?;
+        Ok((parse_time(a)?, parse_time(b)?))
+    }
+    fn skip_seps(&mut self) { while self.peek() == Some(&Tok::Sep) { self.i += 1; } }
+    fn sels(&mut self) -> Result<Vec<String>, String> { Ok(self.word("a selector")?.split(',').filter(|s| !s.is_empty()).map(|s| s.to_string()).collect()) }
+    fn end(&mut self) -> Result<(), String> {
+        match self.peek() { None | Some(Tok::Sep) => Ok(()), other => Err(format!("unexpected {} at end of statement", show(other))) }
+    }
+    fn assigns(&mut self) -> Result<Vec<Assign>, String> {
+        // after '{'
+        let mut out = vec![];
+        loop {
+            self.skip_seps();
+            match self.peek() {
+                Some(Tok::RB) => { self.i += 1; return Ok(out); }
+                None => return Err("missing '}'".into()),
+                _ => {}
+            }
+            let sel = self.word("a selector")?;
+            let mut vals = vec![];
+            while let Some(Tok::W(_)) = self.peek() {
+                let dof = self.word("a joint value name")?;
+                if dof.parse::<f64>().is_ok() { return Err(format!("expected a value name after '{sel}', found number '{dof}'")); }
+                let v = self.len(&format!("{sel} {dof}"))?;
+                vals.push((dof, v));
+            }
+            if vals.is_empty() { return Err(format!("'{sel}' has no values (write e.g. '{sel} bend 20')")); }
+            out.push(Assign { sel, vals });
+        }
+    }
+    fn stmt(&mut self) -> Result<Stmt, String> {
+        let kw = self.word("a statement")?;
+        let s = match kw.as_str() {
+            "clip" => {
+                let name = self.word("clip name")?;
+                let (mut fps, mut len, mut base) = (30.0, Time::Sec(2.0), "stand".to_string());
+                while let Some(k) = self.peek_word().map(|s| s.to_string()) {
+                    self.i += 1;
+                    match k.as_str() {
+                        "fps" => fps = self.num("fps")?,
+                        "len" => len = self.time()?,
+                        "base" => base = self.word("base pose")?,
+                        _ => return Err(format!("unknown clip option '{k}' (fps, len, base)")),
+                    }
+                }
+                if !(1.0..=240.0).contains(&fps) { return Err("fps must be 1..240".into()); }
+                Stmt::Clip { name, fps, len, base }
+            }
+            "pose" => {
+                let name = self.word("pose name")?;
+                let parent = if self.eat_word(":") { Some(self.word("parent pose")?) } else { None };
+                if self.peek() != Some(&Tok::LB) { return Err(format!("expected '{{' after pose {name}")); }
+                self.i += 1;
+                Stmt::Pose { name, parent, assigns: self.assigns()? }
+            }
+            "at" => {
+                let t = self.time()?;
+                let pose = if self.peek() == Some(&Tok::LB) { self.i += 1; PoseRef::Inline(self.assigns()?) } else { PoseRef::Name(self.word("pose name or '{'")?) };
+                let (mut ease, mut overshoot, mut settle, mut only) = ("inout".to_string(), 0.0, None, None);
+                while let Some(k) = self.peek_word().map(|s| s.to_string()) {
+                    self.i += 1;
+                    match k.as_str() {
+                        "ease" => { ease = self.word("easing")?; if !EASES.contains(&ease.as_str()) { return Err(format!("unknown easing '{ease}' ({})", EASES.join(" "))); } }
+                        "overshoot" => overshoot = self.num("overshoot")?,
+                        "settle" => settle = Some(self.time()?),
+                        "only" => only = Some(self.sels()?),
+                        _ => return Err(format!("unknown 'at' option '{k}' (ease, overshoot, settle, only)")),
+                    }
+                }
+                Stmt::At { t, pose, ease, overshoot, settle, only }
+            }
+            "contact" => { let eff = self.word("effector")?; let (t0, t1) = self.range()?; Stmt::Contact { eff, t0, t1 } }
+            "reach" => {
+                let eff = self.word("effector")?;
+                let (t0, t1) = self.range()?;
+                self.expect_word("to")?;
+                let mut anchor = None;
+                if let Some(w) = self.peek_word() { let w = w.to_string(); self.i += 1; anchor = Some(w.trim_end_matches('+').to_string()); }
+                let mut off = [Len { v: 0.0, meters: false }; 3];
+                if self.peek() == Some(&Tok::LP) {
+                    self.i += 1;
+                    for o in off.iter_mut() { *o = self.len("point coordinate")?; }
+                    if self.peek() != Some(&Tok::RP) { return Err("expected ')' after 3 coordinates".into()); }
+                    self.i += 1;
+                } else if anchor.is_none() { return Err("reach needs a target: 'to (x y z)' or 'to head+(x y z)'".into()); }
+                let blend = if self.eat_word("blend") { Some(self.time()?) } else { None };
+                Stmt::Reach { eff, t0, t1, anchor, off, blend }
+            }
+            "lag" => { let sels = self.sels()?; let t = self.time()?; let step = self.eat_word("step"); Stmt::Lag { sels, t, step } }
+            "spring" => {
+                let sels = self.sels()?;
+                let (mut f, mut z) = (3.0, 0.4);
+                while let Some(k) = self.peek_word().map(|s| s.to_string()) {
+                    self.i += 1;
+                    match k.as_str() { "f" => f = self.num("f")?, "z" => z = self.num("z")?, _ => return Err(format!("unknown spring option '{k}' (f, z)")) }
+                }
+                if f <= 0.0 || z < 0.0 { return Err("spring needs f > 0 and z >= 0".into()); }
+                Stmt::Spring { sels, f, z }
+            }
+            "shake" | "osc" | "wave" => {
+                let sels = self.sels()?;
+                let dof = self.word("joint value name")?;
+                let (mut amp, mut freq, mut phase, mut seed, mut range) = (5.0, 8.0, 0.0, 1u64, None);
+                loop {
+                    let Some(k) = self.peek_word().map(|s| s.to_string()) else { break };
+                    self.i += 1;
+                    match k.as_str() {
+                        "amp" => amp = self.num("amp")?, "freq" => freq = self.num("freq")?,
+                        "phase" => phase = self.num("phase")?, "seed" => seed = self.num("seed")? as u64,
+                        _ if k.contains("..") => { self.i -= 1; range = Some(self.range()?); }
+                        _ => return Err(format!("unknown {kw} option '{k}' (amp, freq, phase, seed, T0..T1)")),
+                    }
+                }
+                let (t0, t1) = range.unwrap_or((Time::Sec(0.0), Time::Sec(1e9)));
+                match kw.as_str() {
+                    "shake" => Stmt::Shake { sels, dof, amp, freq, t0, t1, seed },
+                    "osc" => Stmt::Osc { sels, dof, amp, freq, phase, t0, t1 },
+                    _ => { if sels.len() != 1 { return Err("wave takes one chain selector".into()); } Stmt::Wave { sel: sels[0].clone(), dof, amp, freq, phase, t0, t1 } }
+                }
+            }
+            "mark" => { let t = self.time()?; Stmt::Mark { t, name: self.word("marker name")? } }
+            other => return Err(format!("unknown statement '{other}' (clip pose at contact reach lag spring shake osc wave mark)")),
+        };
+        self.end()?;
+        Ok(s)
+    }
+}
+
+pub const EASES: [&str; 9] = ["linear", "in", "out", "inout", "in3", "out3", "inout3", "step", "snap"];
+
+fn show(t: Option<&Tok>) -> String {
+    match t { None | Some(Tok::Sep) => "end of line".into(), Some(Tok::W(w)) => format!("'{w}'"), Some(Tok::LB) => "'{'".into(), Some(Tok::RB) => "'}'".into(), Some(Tok::LP) => "'('".into(), Some(Tok::RP) => "')'".into() }
+}
+
+pub fn parse_time(w: &str) -> Result<Time, String> {
+    let e = || format!("expected a time like 0.5s or 12f, found '{w}'");
+    if let Some(n) = w.strip_suffix('s') { n.parse().map(Time::Sec).map_err(|_| e()) }
+    else if let Some(n) = w.strip_suffix('f') { n.parse().map(Time::Frame).map_err(|_| e()) }
+    else { Err(e()) }
+}
+
+fn parse_len(w: &str) -> Option<Len> {
+    if let Some(n) = w.strip_suffix('m') { n.parse().ok().map(|v| Len { v, meters: true }) } else { w.parse().ok().map(|v| Len { v, meters: false }) }
+}
+
+/// Parse a whole script (or a fragment of one or more statements) into statements with their
+/// normalized single-line source text.
+pub fn parse(src: &str) -> Result<Vec<(Stmt, String)>, String> {
+    let toks = tokenize(src);
+    let mut p = P { t: toks, i: 0 };
+    let mut out = vec![];
+    loop {
+        p.skip_seps();
+        if p.peek().is_none() { break; }
+        let start = p.i;
+        let s = p.stmt().map_err(|e| format!("statement {}: {e}", out.len() + 1))?;
+        let text = render(&p.t[start..p.i]);
+        out.push((s, text));
+    }
+    Ok(out)
+}
+
+fn render(toks: &[Tok]) -> String {
+    let mut s = String::new();
+    let mut depth = 0;
+    for (i, t) in toks.iter().enumerate() {
+        let piece = match t {
+            Tok::W(w) => w.clone(), Tok::LB => { depth += 1; "{".into() } Tok::RB => { depth -= 1; "}".into() }
+            Tok::LP => "(".into(), Tok::RP => ")".into(),
+            Tok::Sep => { if depth > 0 && !matches!(toks.get(i + 1), Some(Tok::RB) | Some(Tok::Sep)) && !matches!(toks.get(i.wrapping_sub(1)), Some(Tok::LB)) { ";".into() } else { continue } }
+        };
+        let glue = matches!(t, Tok::RP | Tok::Sep) || s.ends_with('(') || (matches!(t, Tok::LP) && s.ends_with('+'));
+        if !s.is_empty() && !glue { s.push(' '); }
+        s += &piece;
+    }
+    s
+}
