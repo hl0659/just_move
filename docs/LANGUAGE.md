@@ -1,0 +1,237 @@
+# Just Move motion language
+
+You write a motion as a short script. Every statement you add comes back with a numeric report, so
+you can see what moved and what broke before adding the next one. This file is what `jm help` and
+the MCP tool `jm_help` return.
+
+## Workflow
+
+Command line form: `jm COMMAND -s SESSION [main argument] [--option value]`, for example
+`jm new -s roar rig.json`, `jm op -s roar 'at 1s { head bend 20 }'`, `jm set -s roar 7 '...'`,
+`jm look -s roar 0.5s,0.9s`. Over MCP the same commands are tools named `jm_op`, `jm_look`, ...
+
+1. `host_rig` (Blender) or `new rig.json` starts a session and prints the mapping: whether the
+   rig is a **humanoid** (canonical bone names work) or a **creature** (everything is chains), which
+   chains exist, and the root bone. Read it. Low-confidence lines deserve a look.
+2. `op "clip NAME fps 30 len 3s base stand"` first, then contacts, poses and keys, one `op` at a time.
+3. Read each report. Fix what it flags with `set N "..."`, `del N` or `undo`.
+4. `look 0.9s` (or `look 0.5s,0.9s,1.3s`) gives joint positions, solved knee and elbow flex, body
+   lean and which pins are active, as numbers. `show` prints the numbered script, which is itself a
+   valid script file.
+   **Look at it:** `render` draws a shaded contact sheet with no Blender in about 0.2 s: one column
+   per time, one row per view, labelled with frame and time, left side blue and right side red on
+   the mannequin. `render --times 0s,0.6s,1.1s --views front,side,three_quarter --size 256 --out x.png`
+   (views: front, back, side, side_r, three_quarter, top). It draws a capsule mannequin unless
+   `host_mesh` has fetched the rig's real mesh once, then it draws the real character.
+   `host_render` is the slower Blender render with materials; `svg` is a stick-figure sheet.
+5. `checkpoint NAME` before experiments, `rollback NAME` to return.
+6. `host_apply` bakes it in Blender (or `export` writes the clip file).
+
+How to build a motion that reads well: block the big poses first (anticipation, the action, the
+settle), get the timing right with `ease`, then add `overshoot`, `lag`, `spring` and `shake`. Pin
+feet with `contact` before moving the root, or they will slide.
+
+## Grammar
+
+```
+script    = clip { statement }
+clip      = "clip" NAME ["fps" NUM] ["len" TIME] ["base" ("stand" | "tpose")]
+statement = pose | at | contact | step | reach | lag | spring | shake | osc | wave | mark | ref | layer
+pose      = "pose" NAME [":" PARENT] "{" { assign (";" | newline) } "}"
+assign    = SELECTOR VALUE NUM { VALUE NUM }
+at        = "at" TIME (NAME | "{" assigns "}") ["ease" EASE] ["overshoot" NUM] ["settle" TIME] ["only" SELECTORS]
+contact   = "contact" EFFECTOR RANGE ["rest"]
+step      = "step" EFFECTOR RANGE "by" "(" LEFT FWD ")" ["lift" LENGTH]
+reach     = "reach" EFFECTOR RANGE "to" [ANCHOR "+"] "(" LEFT FWD UP ")" ["blend" TIME]
+lag       = "lag" SELECTORS TIME ["step"]
+spring    = "spring" SELECTORS ["f" HZ] ["z" DAMPING]
+shake     = "shake" SELECTORS VALUE ["amp" NUM] ["freq" HZ] [RANGE] ["seed" INT]
+osc       = "osc" SELECTORS VALUE ["amp" NUM] ["freq" HZ] ["phase" DEG] [RANGE]
+wave      = "wave" CHAIN VALUE ["amp" NUM] ["freq" HZ] ["phase" DEG_PER_BONE] [RANGE]
+mark      = "mark" TIME NAME
+ref       = "ref" NAME "from" PATH
+layer     = "layer" NAME RANGE ["from" TIME] ["speed" NUM] ["gain" NUM] ["contacts"]
+
+TIME      = NUM "s" | NUM "f"            0.5s, 12f
+RANGE     = TIME ".." TIME               0.9s..2.1s
+SELECTORS = SELECTOR { "," SELECTOR }    no spaces around commas
+EASE      = linear | in | out | inout | in3 | out3 | inout3 | snap | step
+EFFECTOR  = foot.L | foot.R | hand.L | hand.R | chain:NAME
+```
+
+`#` starts a comment. `;` or a newline ends a statement. Names with spaces go in quotes:
+`bone:"head 1"`. Lengths are fractions of the rig's height unless suffixed `m` (`0.1` or `0.18m`).
+
+## Selectors
+
+| Selector | Means |
+| --- | --- |
+| `head`, `jaw`, `hips`, `spine`, `chest`, `upper_chest`, `neck` | one canonical bone |
+| `upper_arm.L`, `foot.R` | one side |
+| `upper_arm`, `upper_arm.*` | both sides, mirrored so one number is symmetric |
+| `torso` | spine + chest + upper_chest; the value is split **equally** between them (30 gives 10 each) |
+| `arms`, `legs` (with optional `.L` / `.R`) | the three limb bones (for lag, spring) |
+| `fingers`, `thumb`, `index`, `middle`, `ring`, `little` (optional side) | finger groups; `curl` and `spread` are weighted per joint |
+| `chain:tail`, `chain:ear.L`, `chain:ear.*` | a named chain; a value is split equally along it, so the chain curves evenly. For a straight chain that hinges at its base use `chain:tail[0]` |
+| `chain:tail[2]` | one bone of a chain, counted from 0 at the root end |
+| `bone:NAME`, `bone:"Some Name"` | any animatable rig bone by its own name |
+| `root` | body translation: `x` (left), `fwd`, `up` (or `drop`) |
+| `all` | every animated bone (for lag, spring) |
+
+A canonical bone the rig does not have is skipped with a warning, so one script can run on many rigs.
+On a creature rig there are no canonical bones: use `chain:` and `bone:`. The mapping names chains
+from the rig's own bone names and cannot tell you which is the neck or a leg; `look 0s` lists every
+chain's joints from root to tip, which shows where each one sits. A chain often runs through several
+body parts (a neck chain may end in the skull). `root` moves the root bone only (hips or pelvis); to
+lower a quadruped's chest, bend the spine chain or lower the root and let the pinned legs fold.
+One side only works the same way as both: `upper_arm.L swing 20` and `upper_arm.R swing 20` both
+swing forward.
+
+## Joint values (degrees)
+
+Zero is a normalized T-pose: arms straight out, legs straight down, whatever the rig's own rest pose.
+`base stand` starts from arms at the sides instead.
+
+| Bones | Values | Positive means |
+| --- | --- | --- |
+| hips, spine, chest, upper_chest, neck, head, torso | `bend` `side` `twist` | forward / lean to own left / turn to own left |
+| shoulder | `raise` `swing` | shrug / forward |
+| upper_arm | `raise` `swing` `twist` | up (0 = horizontal, -80 = at the side) / forward / thumb rolls down |
+| lower_arm | `bend` `twist` | elbow flex / pronate |
+| hand | `bend` `side` `twist` | toward palm / toward thumb / pronate |
+| upper_leg | `swing` `spread` `twist` | knee forward / leg out / toes out |
+| lower_leg | `bend` | knee flex |
+| foot | `bend` `side` `twist` | toes up / sole inward / toes out |
+| toes | `bend` | toes up |
+| jaw | `open` | open |
+| fingers, thumb | `curl` `spread` | close / fan out |
+| chain and `bone:` on a non-canonical bone | `bend` `side` `twist` | see below |
+
+Chain bones take their axes from the direction the bone points at rest:
+
+- Bone lying roughly level (tail, spine of a quadruped, wing, snout): `bend` lifts the tip; `side`
+  swings the tip to the character's left (centre chains) or forward (`.L` / `.R` chains).
+- Bone standing roughly upright or hanging (ear, leg, antenna): `bend` tips it forward, `side` tips
+  it to the character's left.
+- `twist` always turns the bone about its own length.
+
+Rotation order is fixed per bone: the first value listed in the table row is applied outermost. For the upper arm that makes `raise -80 swing 30` "arm at the side, swung forward 30".
+
+## Statements
+
+**pose** names a set of values. `pose b : a { ... }` starts from `a`. A pose that descends from
+`stand` or `tpose` is a *full* pose: keying it also returns every other animated joint to the base
+pose. A pose with no parent only touches what it lists.
+
+**at** keys a pose at a time. Motion into the key uses `ease` (default `inout`; `snap` is a violent
+attack). `overshoot 0.15` swings 15% past and rings down over `settle` (default 0.3s). `only` limits
+the key to some bones (use it to overshoot the head but not the body). `at 1s { head bend -20 }`
+keys values inline. Overshoot applies to every value in the key, root travel included.
+
+There is no hold statement: a joint always interpolates from its previous key (or from the base
+pose at 0s) to the next one. To keep something still until 1s and then move it, key it twice:
+`at 1s { jaw open 0 }` then `at 1.2s { jaw open 30 }`. To freeze a pose, key it again later:
+`at 1.45s alert` ... `at 2.5s alert`. `snap` covers about 97% of the move in the first half of the
+interval and does not overshoot by itself. A key past the end of the clip is accepted with a warning.
+
+**mark** names a moment (`mark 0.98s roar`); markers travel with the clip into Blender.
+
+**contact** pins a foot, hand or chain tip. Where it pins, in order of precedence:
+`contact foot.L 0s..2s rest` pins at the rig's rest-pose position (the safe choice at the start of a
+clip, and for creature paws); a contact that starts where a `step` or another contact on the same
+effector ends continues from that exact spot; otherwise it pins where your poses (forward
+kinematics) put the effector at the start of the range. That last case depends on your keys: if a
+key at that moment bends the spine or hips, the foot is planted where that pose throws it, and
+editing keys around the start of the range moves the plant. Prefer `rest` or `step` when it matters.
+At the ends of a range the limb blends to and from its keyed pose over 0.1s (no blend at the clip's
+ends or where ranges join).
+Feet and ground-level chain tips are snapped to the floor and kept flat. Legs and arms use two-bone
+IK (knees forward, elbows back unless your pose already bends them another way); chains use FABRIK
+over every bone of the chain, keeping the last bone's orientation. Move `root` and the limbs follow.
+
+**step** moves a planted foot or paw to a new plant: `step foot.L 1.0s..1.3s by (0.15 0)` travels
+0.15 of body height to the character's left along an arc (`lift`, default 0.04). Put a `contact` on
+each side of it and move `root` over the same time:
+
+```
+contact foot.L 0s..1s rest;  step foot.L 1s..1.3s by (0.15 0);  contact foot.L 1.3s..4s
+```
+
+**reach** sends an effector to a point: `reach hand.L 1s..1.5s to head+(0.05 0.1 0)` (offset is
+left, forward, up from the anchor bone) or `to (0.2 0.3 1.0)` measured from the floor point under the root bone's **rest** position (not
+its animated one). `look` prints positions relative to the rig's origin, which can differ. The
+report's `gaps` covers reaches; `slide` covers contacts only.
+
+**lag** delays bones so they trail: `lag lower_arm,hand 0.05s step` (each selected bone further
+down the limb adds another delay). **spring** runs the selected joints through a damped spring
+(`f` in Hz, `z` damping; lower `z` is looser) for drag and settle. **shake** adds seeded tremor,
+**osc** a sine, **wave** a sine travelling down a chain. All three fade in and out over their range.
+
+**ref / layer** bring in reference motion (`jm.ref/1`, for example from the video tool) for the
+bones it covers; your own values then act as offsets on top of it. `gain 1.3` exaggerates it,
+`contacts` turns the reference's contact intervals into pins.
+
+## The report
+
+```
+ok #12 at 0.98s roar ease snap overshoot 0.14 | feral_roar 97f@30 3.2s
+delta: 54 bones f22-70, max rot 96deg upper_arm.L @f29, max pos 0.61m hand.L @f29
+slide: foot.L 0.0m foot.R 0.0m | pen: 0 | gaps: 0
+limits: 1 (jaw.open 41.2 vs 40.0 @f33)
+vel: 1022deg/s upper_arm.L @f23 | com: margin 0.032m @f32
+hits: hand.Lxhand.R 0.042m @f18
+warn: none
+```
+
+- **delta**: what this op changed, measured on world orientation and position, so a child bone
+  carried by its parent counts as changed. "no change" on a pose definition is normal: poses move
+  nothing until keyed. Bones the mapper could not name canonically appear as `chain:NAME[i]`, on
+  humanoids too (twist segments, face bones).
+- **slide**: how far a planted foot or pinned chain drifts along the floor. Should be about 0.
+- **pen**: deepest any joint goes below the floor, compared with the rest pose.
+- **gaps**: a pinned or reaching limb that cannot get there (too far). Lower the root or move less.
+- **limits**: joint values outside a normal human range (humanoid bones only). A warning, not a ban.
+- **vel**: fastest joint. Above roughly 1500 deg/s is a snap or a pop; check that frame.
+- **com**: distance from the centre of mass to the edge of the feet's support area, at the worst
+  frame. Negative means the character would topple there, which is expected mid-step when one foot
+  is in the air. Humanoid only; creature rigs print `n/a`.
+- **hits**: body parts passing through each other, from a capsule estimate (humanoid only).
+- **warn**: things that were skipped, such as a bone this rig does not have.
+
+A failed op starts with `ERR`, names the problem, and changes nothing.
+
+## Examples
+
+Humanoid, a roar in three beats:
+
+```
+clip feral_roar fps 30 len 3.2s base stand
+contact foot.L 0s..3.2s rest
+contact foot.R 0s..3.2s rest
+pose coil : stand { root up -0.13; hips bend 16; torso bend 39; head bend 16; upper_arm raise -52 swing 28; lower_arm bend 100; fingers curl 60 }
+pose roar : stand { root up -0.06 fwd 0.045; torso bend -27; neck bend -16; head bend -28; upper_arm raise -34 swing -32; lower_arm bend 62; hand bend -38; fingers curl 38 spread 26; jaw open 36 }
+at 0.55s coil ease inout
+at 0.72s coil
+at 0.98s roar ease snap overshoot 0.14 settle 0.4s
+at 2.15s roar
+at 3.2s stand ease inout
+shake head twist amp 6 freq 6 0.95s..2.2s
+lag lower_arm,hand 0.05s step
+```
+
+Quadruped, chains only (chain names come from the rig; yours will differ):
+
+```
+clip creature_roar fps 30 len 3s base tpose
+contact chain:fore.L 0s..3s rest
+contact chain:fore.R 0s..3s rest
+contact chain:rear.L 0s..3s rest
+contact chain:rear.R 0s..3s rest
+pose neutral : tpose { }
+pose roar : neutral { root up -0.06; chain:back bend 4; chain:throat bend 40; bone:mandible bend -36; chain:tail bend 48 }
+at 0.95s roar ease snap overshoot 0.15
+at 2.1s roar
+at 3s neutral ease inout
+wave chain:tail side amp 9 freq 2.2 phase 45 0.9s..2.4s
+spring chain:tail f 2.5 z 0.35
+```

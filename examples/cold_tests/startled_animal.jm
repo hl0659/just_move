@@ -1,0 +1,20 @@
+#1 clip startle fps 30 len 4s base stand
+#2 reach chain:fore.L 0s..4s to (0.11m 0.92m 0m) blend 0s
+#3 reach chain:fore.R 0s..4s to (-0.11m 0.92m 0m) blend 0s
+#4 contact chain:rear.L 0s..4s
+#5 contact chain:rear.R 0s..4s
+#6 pose sniff { chain:throat bend -80; chain:back bend -30; chain:tail bend -12; chain:ear.* bend -25; root drop 0.02 }
+#7 at 0s sniff
+#8 osc chain:throat bend amp 4 freq 3 0s..1.2s
+#9 osc chain:throat side amp 6 freq 0.8 0s..1.2s
+#10 at 1.25s sniff
+#11 pose alert { chain:throat bend 20; chain:back bend 2; chain:tail bend 35; chain:ear.* bend 15; root drop 0.02 }
+#12 at 1.45s alert ease snap overshoot 0.08 settle 0.25s
+#13 at 2.5s alert
+#14 pose rest { chain:throat bend -8; chain:back bend 0; chain:tail bend -5; chain:ear.* bend -8; root up 0 }
+#15 at 3.8s rest ease inout
+#16 spring chain:tail f 4 z 0.45
+#17 shake chain:tail side amp 1.5 freq 9 1.5s..2.5s seed 3
+#18 at 1.5s { chain:mandible bend -6 } ease snap
+#19 at 1.3s { chain:mandible bend 0 }
+#20 at 3.6s { chain:mandible bend 0 }

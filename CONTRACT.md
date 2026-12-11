@@ -1,4 +1,4 @@
-# Just Move contract (v1)
+# Just Move contract (v1.2)
 
 Owner: the Rust core thread. Siblings (Blender bridge, video-to-motion) build against this file as it
 stands on `main`. Any change is announced in the **Changelog** at the bottom, never made silently.
@@ -18,9 +18,11 @@ The LLM talks to **one** MCP server: `jm mcp` (stdio). `jm` reaches Blender thro
 
 ## 1. Spaces and units
 
-- Core space equals Blender armature space: right-handed, **+Z up**, character faces **-Y**,
-  character's **left is +X**. Metres.
-- The bridge sends everything in armature space (not world), and says where the ground is.
+- Core space: right-handed, **+Z up**, character faces **-Y**, character's **left is +X**. Metres.
+- (v1.1) The bridge describes the rig in **world space with the armature object's rotation and
+  scale applied** ("rig.describe space"), because imported rigs often carry a 0.01 scale or a 90
+  degree object rotation. Everything the core sends back (`verify.heads`) is in that same space.
+  `rot` is unaffected; the bridge divides `loc` by the object scale.
 - Quaternions are `[w, x, y, z]`. Vectors are `[x, y, z]`. Matrices are row-major 3x3 `[[..],[..],[..]]`.
 - Time is frames at the clip's `fps`; frame 0 is the first frame. The bridge chooses the scene start frame.
 
@@ -48,7 +50,16 @@ A missing optional bone is skipped and its children attach to the nearest mapped
 
 **Named chains** cover everything that is not humanoid (tail, ears, wings, tentacles, extra limbs, hair).
 A chain is an ordered list of rig bones, parent first, with a name (`tail`, `ear.L`, `wing.R`, ...).
-The mapper proposes chains from unmapped bone runs; a profile may add or rename them.
+
+(v1.1) **Any rig is first-class.** Every animatable bone that is not a canonical humanoid bone is put
+in a chain (a run of single-child bones; a lone bone is a chain of one), named from the bones' shared
+name tokens. A rig that is not an upright humanoid (quadruped, snake, bird, prop) gets
+`"humanoid": false`, an empty `map`, and is driven entirely through chains and `bone:NAME`
+selectors, with IK and ground contact available on any chain (`contact chain:fore.L ...`).
+The profile's `root_bone` is the bone that body translation (`root`) moves: hips on a humanoid, the
+deepest bone carrying at least 80% of the skeleton otherwise. Bones the mapper treats as helpers
+(names containing twist, roll, ik, pole, ctrl, end, nub, target, helper, mch, tweak, top) are never
+animated and follow their parents.
 
 ### Zero pose
 
@@ -72,7 +83,8 @@ script. The bridge never needs to know about this.
 | toes | `bend` | toes up |
 | jaw | `open` | mouth opens |
 | finger bones | `curl` / `spread` | flex to palm / fan away from middle finger |
-| chain bones | `bend` / `side` / `twist` | about character X / about character Z / about the chain's own axis |
+| chain bones, level (tail, wing, quadruped spine) | `bend` / `side` / `twist` | tip lifts / tip swings to character's left (centre chains) or forward (`.L`/`.R` chains) / about its own length |
+| chain bones, upright or hanging (ear, leg) | `bend` / `side` / `twist` | tips forward / tips to character's left / about its own length |
 | root (hips translation) | `x` / `fwd` / `up` | left / forward / up, in fractions of rig height |
 
 ## 3. Rig description `jm.rig/1` (bridge to core)
@@ -97,7 +109,10 @@ script. The bridge never needs to know about this.
 }
 ```
 
-- `head`, `tail`: rest positions in armature space, metres (apply the armature object's scale first).
+- `head`, `tail`: rest positions, metres, in rig.describe space (section 1).
+- (v1.1) **Tails are not trusted.** glTF and FBX imports carry meaningless tails. If most parent
+  tails do not sit on a child's head, the core rebuilds every tail from child head positions and
+  says so in the profile warnings. Bone direction and length always come from heads.
 - `rest`: the bone's rest orientation in armature space, i.e. Blender `bone.matrix_local.to_3x3()`.
   Columns are the bone's local X, Y, Z axes; Blender bones point along local +Y.
 - `ground_z`: floor height in armature space. If unknown, omit it and the core uses the lowest foot/toe point.
@@ -115,6 +130,8 @@ script. The bridge never needs to know about this.
   "height": 1.72,
   "map": { "hips": {"bone": "mixamorig:Hips", "score": 0.97, "why": "name+hier"} },
   "chains": { "tail": ["Tail1", "Tail2", "Tail3"] },
+  "humanoid": true,
+  "root_bone": "mixamorig:Hips",
   "unmapped_required": [],
   "warnings": []
 }
@@ -162,7 +179,10 @@ Dense: one sample per frame for every animated bone. The bridge writes keys; it 
 - Scale is never animated.
 - Quaternions are sign-continuous along a track (no flips between neighbouring frames).
 
-`verify` holds armature-space head positions the core predicts for a few frames. After applying a clip
+(v1.1) `canonical` is the canonical bone name, or `chain:NAME[i]` for a chain bone. Tracks are only
+emitted for bones that move; the bridge resets every other bone to identity.
+
+`verify` holds head positions (rig.describe space) the core predicts for a few frames. After applying a clip
 the bridge should read the same bones back and report the largest distance (`clip.apply` result,
 section 6). A mismatch above 1 mm means the two sides disagree about the rig, and is a bug to report,
 not to hide.
@@ -182,6 +202,11 @@ not to hide.
 | `clip.apply` | `{"clip": <jm.clip/1>, "armature": "...", "action": "name", "start_frame": 1, "replace": true}` | `{"action": "name", "frames": [1, 73], "verify_max_error_m": 0.0002}` |
 | `render.views` | `{"armature": "...", "frames": [1, 24], "views": ["front", "side", "top", "three_quarter"], "size": 512}` | `{"images": [{"frame": 1, "view": "front", "path": "/abs/x.png"}]}` |
 | `pose.readback` | `{"armature": "...", "frames": [1, 24], "bones": ["..."]}` | `{"heads": {"bone": [[x,y,z], ...]}}` (armature space, evaluated with constraints) |
+
+(v1.1) Bridge extensions, defined by the bridge thread and documented in `blender/`: `mesh.measure`
+(real-mesh floor contact, slide and self-penetration), `snapshot.take` / `snapshot.list` /
+`snapshot.restore`, `file.open` / `file.save`, `shutdown` (headless). `clip.apply` may return extra
+fields. The core does not call these yet.
 
 Frames in bridge params are **scene frames** (`start_frame` + clip frame). Paths are absolute on the
 Blender machine. `render.views` should be fast (workbench or EEVEE, small size); several frames and views
@@ -222,7 +247,17 @@ language can then trim, exaggerate, pin and check like any other motion.
   may add `"rotations": {"<canonical>": [[w,x,y,z], ...]}`: world-space rotation of the bone
   **relative to the normalized T-pose** (section 2). When present it wins over `points` for that bone.
 
-In the language: `ref roar_take3 from "roar_take3.json"` then `layer roar_take3 0s..3s [gain 1.2]`.
+(v1.1) Optional extra fields, as the video tool emits them: `"contacts": [{"effector": "foot.L",
+"start": 12, "end": 40}]` (inclusive reference frames; used when the layer says `contacts`) and
+`"keys": [frame, ...]` (ignored by the core for now). Unknown fields are ignored. The floor is
+z = 0. Root height is matched at the hip joints (midpoint of the two `upper_leg` points) scaled by
+leg length; horizontal travel is taken from `hips` relative to the layer's first frame.
+`confidence` is read but **not used yet** (see SHORTCUTS.md).
+
+In the language: `ref roar_take3 from "roar_take3.json"` then
+`layer roar_take3 0s..3s [from 0.5s] [speed 1] [gain 1.2] [contacts]`. The core can also write this
+format from any compiled clip (`jm compile ... --ref_out file.json`), which moves a motion from one
+rig to another.
 
 ## 8. Motion language (summary; full grammar in `docs/LANGUAGE.md`)
 
@@ -239,6 +274,9 @@ shake head twist amp 5 freq 9 0.8s..1.6s
 lag lower_arm,hand 0.05s
 spring chain:tail f 2.5 z 0.3
 reach hand.L 1.0s..1.4s to head+(0.1 -0.1 0.0)
+contact chain:fore.L 0s..3s rest
+step foot.L 1s..1.3s by (0.15 0)
+at 1s { chain:tail bend 40; bone:"jaw lower" bend -30 }
 ```
 
 ## 9. Per-op report `jm.report/1`
@@ -263,6 +301,43 @@ max_ang_vel {deg_s, bone, frame}, com_margin_m {min, frame}, self_hits [{a, b, d
 
 A failed op changes nothing and returns `ok: false` with a one-line error naming the token.
 
+## 10. Mesh `jm.mesh/1` and review without Blender (v1.2)
+
+The core draws shaded PNG contact sheets itself (`jm render`, MCP `jm_render` returns the image), so a
+model can look at a motion with no Blender running. With no mesh it draws a mannequin of capsules on
+the bones. With a mesh it skins the real character (linear blend, top 4 weights).
+
+Bridge method `mesh.export`, params `{"armature": "...", "max_triangles": 30000, "path": optional}`.
+The bridge always writes a file and returns `{"path", "vertices", "triangles", "bones", "note", "bytes"}`.
+The file holds:
+
+```json
+{"format": "jm.mesh/1", "name": "Armature",
+ "vertices": [[x, y, z], ...],
+ "triangles": [[a, b, c], ...],
+ "skin": {"bones": ["bone name", ...], "indices": [[i, i, i, i], ...], "weights": [[w, w, w, w], ...]},
+ "note": "free text: base mesh, thinning, ..."}
+```
+
+Vertices are rest positions in the same space as `jm.rig/1`. All meshes bound to the armature are
+merged, base mesh without modifiers. `indices` point into `skin.bones`; weights are normalised and
+padded with weight 0. Over `max_triangles` the bridge keeps an evenly spaced subset of triangles
+(holes, not decimation) and says so in `note`. `jm host_mesh` stores the file in the session; after
+that `jm render` needs no Blender.
+
 ## Changelog
 
 - v1 (2026-12-11): first version.
+- v1.1 (2026-12-11), all additive except the first item:
+  - Section 1: the rig is described in world space with the armature object transform applied
+    (bridge thread's finding on imported rigs), not raw armature space.
+  - Section 2: any rig is first-class. Every non-canonical bone is in a named chain; creature rigs
+    have `humanoid: false`; chain axes are defined from the bone's own direction; `root_bone`.
+  - Section 3: tails are not trusted and are rebuilt from child heads when they look meaningless.
+  - Section 4: profile gains `humanoid` and `root_bone`.
+  - Section 5: `canonical` may be `chain:NAME[i]`; only moving bones get tracks.
+  - Section 6: bridge extension methods listed.
+  - Section 7: optional `contacts` and `keys`; how root motion is scaled; `--ref_out`.
+  - Section 8: `bone:NAME`, `chain:NAME[i]`, chain effectors, `ref` / `layer`, `step`, `contact ... rest`.
+  - Section 9: report also carries `joint_limit_count` and `airborne_frames`.
+- v1.2 (2026-12-11), additive: section 10, `jm.mesh/1`, bridge method `mesh.export`, core `render`.

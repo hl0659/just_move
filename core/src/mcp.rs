@@ -1,0 +1,68 @@
+//! Minimal MCP server over stdio (newline-delimited JSON-RPC 2.0), exposing api::TOOLS.
+use crate::api;
+use serde_json::{json, Value};
+use std::io::{BufRead, Write};
+
+pub fn serve() {
+    let stdin = std::io::stdin();
+    let mut out = std::io::stdout();
+    for line in stdin.lock().lines() {
+        let Ok(line) = line else { break };
+        if line.trim().is_empty() { continue; }
+        let Ok(req) = serde_json::from_str::<Value>(&line) else {
+            let _ = writeln!(out, "{}", json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32700, "message": "parse error"}}));
+            continue;
+        };
+        let id = req.get("id").cloned();
+        let method = req["method"].as_str().unwrap_or("");
+        let result: Result<Value, (i64, String)> = match method {
+            "initialize" => Ok(json!({
+                "protocolVersion": req["params"]["protocolVersion"].as_str().unwrap_or("2024-11-05"),
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "just-move", "version": env!("CARGO_PKG_VERSION")},
+                "instructions": "Animate rigs from text. Call 'help' first, then host_rig (or new), then build the motion one op at a time and read each report."
+            })),
+            "ping" => Ok(json!({})),
+            "tools/list" => Ok(json!({"tools": api::TOOLS.iter().map(|(name, desc, params)| {
+                let props: serde_json::Map<String, Value> = params.iter().map(|(p, d, _)| (p.to_string(), json!({"type": "string", "description": d}))).collect();
+                let req: Vec<&str> = params.iter().filter(|p| p.2).map(|p| p.0).collect();
+                json!({"name": format!("jm_{name}"), "description": desc, "inputSchema": {"type": "object", "properties": props, "required": req}})
+            }).collect::<Vec<_>>()})),
+            "tools/call" => {
+                let name = req["params"]["name"].as_str().unwrap_or("");
+                let args = req["params"].get("arguments").cloned().unwrap_or(json!({}));
+                let tool = name.strip_prefix("jm_").unwrap_or(name);
+                if !api::TOOLS.iter().any(|t| t.0 == tool) { Err((-32602, format!("unknown tool '{name}'"))) }
+                else if tool == "render" {
+                    match api::render_bytes(&args) {
+                        Ok((png, what)) => Ok(json!({"content": [{"type": "image", "data": b64(&png), "mimeType": "image/png"}, {"type": "text", "text": what}], "isError": false})),
+                        Err(e) => Ok(json!({"content": [{"type": "text", "text": format!("ERR {e}")}], "isError": true})),
+                    }
+                }
+                else {
+                    let (text, is_err) = match api::call(tool, &args) { Ok(t) => (t, false), Err(e) => (format!("ERR {e}"), true) };
+                    Ok(json!({"content": [{"type": "text", "text": text}], "isError": is_err}))
+                }
+            }
+            m if m.starts_with("notifications/") => continue,
+            _ => Err((-32601, format!("method '{method}' not found"))),
+        };
+        let Some(id) = id else { continue };
+        let msg = match result { Ok(r) => json!({"jsonrpc": "2.0", "id": id, "result": r}), Err((c, m)) => json!({"jsonrpc": "2.0", "id": id, "error": {"code": c, "message": m}}) };
+        let _ = writeln!(out, "{msg}");
+        let _ = out.flush();
+    }
+}
+
+fn b64(data: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(data.len() * 4 / 3 + 4);
+    for ch in data.chunks(3) {
+        let n = (ch[0] as u32) << 16 | (*ch.get(1).unwrap_or(&0) as u32) << 8 | *ch.get(2).unwrap_or(&0) as u32;
+        out.push(T[(n >> 18) as usize & 63] as char);
+        out.push(T[(n >> 12) as usize & 63] as char);
+        out.push(if ch.len() > 1 { T[(n >> 6) as usize & 63] as char } else { '=' });
+        out.push(if ch.len() > 2 { T[n as usize & 63] as char } else { '=' });
+    }
+    out
+}

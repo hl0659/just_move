@@ -1,0 +1,35 @@
+# Feral roar on a quadruped with no humanoid bones: everything is addressed through chains and bones.
+# Chains on the demo wolf: back[4] throat[3] (ends in the skull) tail[5] fore.L/R[4] rear.L/R[4] ear.L/R mandible body_base
+clip creature_roar fps 30 len 3.0s base tpose
+pose neutral : tpose { }
+pose coil : neutral {
+  root up -0.07 fwd -0.05
+  chain:back bend -14
+  chain:throat bend -32
+  chain:tail bend -25
+  chain:ear.* bend -30
+}
+pose roar : neutral {
+  root up -0.06 fwd 0.0
+  chain:back bend 4
+  chain:throat bend 40
+  bone:mandible bend -36
+  chain:tail bend 48
+  chain:ear.* bend -55
+}
+contact chain:fore.L 0s..3s
+contact chain:fore.R 0s..3s
+contact chain:rear.L 0s..3s
+contact chain:rear.R 0s..3s
+at 0.5s coil ease inout
+at 0.7s coil
+at 0.95s roar ease snap overshoot 0.15 settle 0.4s
+at 2.1s roar
+at 3.0s neutral ease inout
+shake bone:skull twist amp 7 freq 6 0.95s..2.15s
+shake bone:skull side amp 4 freq 8 0.95s..2.15s seed 4
+shake bone:mandible bend amp 5 freq 10 0.95s..2.15s seed 7
+wave chain:tail side amp 9 freq 2.2 phase 45 0.9s..2.4s
+lag chain:throat 0.035s step
+spring chain:tail f 2.5 z 0.35
+mark 0.95s roar

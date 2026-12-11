@@ -1,0 +1,19 @@
+[package]
+name = "jm"
+version = "0.1.0"
+edition = "2021"
+description = "Just Move: a motion language and rig mapper that lets LLMs animate any rig"
+license = "MIT OR Apache-2.0"
+
+[[bin]]
+name = "jm"
+path = "src/main.rs"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+glam = "0.29"
+png = "0.17"
+
+[profile.release]
+opt-level = 3

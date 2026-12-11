@@ -1,0 +1,52 @@
+# Feral roar. Written from the prompt "feral roar" using only the motion language.
+# Beats: settle into a wide stance, coil down and in (anticipation), explode up and back with the
+# jaw wide and arms flung out (the roar), hold it shaking, sag, recover.
+clip feral_roar fps 30 len 3.2s base stand
+pose ready : stand { upper_leg spread 9 twist 14; root up -0.015 }
+pose coil : ready {
+  root up -0.13 fwd -0.02
+  hips bend 16
+  torso bend 39; neck bend 10; head bend 16
+  shoulder raise 10 swing 20
+  upper_arm raise -52 swing 28 twist 25; lower_arm bend 100; hand bend 25
+  fingers curl 60 spread 10; thumb curl 30
+}
+pose roar : ready {
+  root up -0.06 fwd 0.045
+  hips bend 4
+  torso bend -27; neck bend -16; head bend -28
+  shoulder raise 4 swing -20
+  upper_arm raise -34 swing -32 twist -35; lower_arm bend 62 twist -45; hand bend -38
+  fingers curl 38 spread 26; thumb curl 6 spread 22
+  jaw open 36
+}
+pose spent : ready {
+  root up -0.05 fwd 0.01
+  torso bend 15; neck bend 8; head bend 10
+  upper_arm raise -66 swing 10; lower_arm bend 34
+  fingers curl 28; jaw open 9
+}
+contact foot.L 0s..3.2s
+contact foot.R 0s..3.2s
+at 0s ready
+at 0.55s coil ease inout
+at 0.72s coil
+at 0.98s roar ease snap overshoot 0.14 settle 0.4s
+at 2.15s roar
+at 2.7s spent ease inout
+at 3.2s ready ease inout
+# the hold is alive: head and jaw tremble, chest heaves, arms strain
+shake head twist amp 6 freq 6 0.95s..2.2s
+shake head side amp 3 freq 8 0.95s..2.2s seed 5
+shake jaw open amp 4 freq 10 0.95s..2.2s seed 9
+shake torso twist amp 6 freq 5 0.95s..2.2s seed 3
+shake lower_arm bend amp 6 freq 7 0.95s..2.2s seed 4
+shake fingers curl amp 8 freq 9 0.95s..2.2s seed 6
+osc root up amp 0.006 freq 3 0.98s..2.15s
+# follow-through: extremities trail the torso
+lag neck,head 0.04s step
+lag lower_arm,hand 0.05s step
+lag fingers,thumb 0.12s
+mark 0.55s coil
+mark 0.98s roar
+mark 2.7s spent
