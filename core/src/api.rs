@@ -69,11 +69,11 @@ fn bridge(method: &str, params: Value) -> Result<Value, String> {
 fn new_session(dir: &Path, rigj: &RigJson, profile: Option<Profile>) -> Result<String, String> {
     let rig = Rig::from_json(rigj)?;
     let profile = profile.unwrap_or_else(|| rig::auto_map(&rig));
-    Solver::new(rig, &profile)?;
+    let sv = Solver::new(rig, &profile)?;
     wr(&dir.join("rig.json"), &serde_json::to_string(rigj).unwrap())?;
     wr(&dir.join("profile.json"), &serde_json::to_string_pretty(&profile).unwrap())?;
     wr(&dir.join("script.jm"), "")?;
-    Ok(format!("session {} ready\n{}", dir.display(), rig::profile_summary(&profile)))
+    Ok(format!("session {} ready\n{}{}", dir.display(), rig::profile_summary(&profile), crate::limbs::summary(&sv, &sv.limbs)))
 }
 
 fn parse_times(a: &Value, c: &Compiled) -> Result<Vec<usize>, String> {
@@ -146,6 +146,20 @@ pub fn call(tool: &str, a: &Value) -> Result<String, String> {
                 if frag.len() != 1 { return Err("set takes exactly one statement".into()); }
                 new[n - 1] = frag[0].1.clone();
                 commit(&dir, new, &format!("set #{n} {}", frag[0].1), as_json)
+            }
+        }
+        "limbs" => { let sv = solver(&dir)?; Ok(format!("{}{}", crate::limbs::summary(&sv, &sv.limbs), crate::limbs::states_table())) }
+        "expand" => {
+            let n = a["n"].as_u64().or(a["n"].as_str().and_then(|x| x.trim_start_matches('#').parse().ok())).ok_or("missing statement number 'n'")? as usize;
+            let sv = solver(&dir)?;
+            let ls = lines(&dir);
+            if n < 1 || n > ls.len() { return Err(format!("no statement #{n} (script has {})", ls.len())); }
+            let st = lang::parse(&ls.join("\n"))?;
+            let Some(Stmt::Clip { fps, len, .. }) = st.first().map(|x| &x.0) else { return Err("the script has no clip statement".into()) };
+            let (fps, total) = (*fps, len.secs(*fps));
+            match &st[n - 1].0 {
+                Stmt::Recipe { .. } => Ok(crate::recipes::expand(&sv, &st[n - 1].0, total, fps)?.join("\n")),
+                _ => Err(format!("#{n} is not a recipe (leap, pounce, shakeoff)")),
             }
         }
         "show" => Ok(lines(&dir).iter().enumerate().map(|(i, l)| format!("#{} {l}", i + 1)).collect::<Vec<_>>().join("\n")),
@@ -265,6 +279,8 @@ pub const TOOLS: &[(&str, &str, &[(&str, &str, bool)])] = &[
     ("op", "Append one or more statements to the script. Returns the numeric report: what moved, foot slide, penetration, contact gaps, joint limits, velocity, balance. A failed op changes nothing.", &[("session", "session name", false), ("text", "statement(s) in the motion language", true), ("json", "true for JSON report", false)]),
     ("set", "Replace statement #n.", &[("session", "session name", false), ("n", "statement number", true), ("text", "new statement", true)]),
     ("del", "Delete statement #n.", &[("session", "session name", false), ("n", "statement number", true)]),
+    ("limbs", "List the rig's limbs (legs, arms, tails, free limbs), their group (fore/hind) and which way each joint folds, as the tool found them.", &[("session", "session name", false)]),
+    ("expand", "Print the ordinary statements a recipe (leap, pounce, shakeoff) stands for. Paste them over the recipe with set/del/op to edit them.", &[("session", "session name", false), ("n", "statement number of the recipe", true)]),
     ("show", "Show the numbered script. The output is itself a valid script.", &[("session", "session name", false)]),
     ("report", "Recompute the checks for the whole clip.", &[("session", "session name", false), ("json", "true for JSON", false)]),
     ("look", "Numeric view of one or more frames: joint positions, solved knee and elbow flex, lean, which IK pins are active, and authored joint values.", &[("session", "session name", false), ("time", "e.g. 0.8s or 24f, or a comma list 0.5s,0.9s", true)]),
