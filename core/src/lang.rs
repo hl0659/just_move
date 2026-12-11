@@ -18,7 +18,8 @@ pub enum Stmt {
     Clip { name: String, fps: f64, len: Time, base: String },
     Pose { name: String, parent: Option<String>, assigns: Vec<Assign> },
     At { t: Time, pose: PoseRef, ease: String, overshoot: f64, settle: Option<Time>, only: Option<Vec<String>> },
-    Contact { eff: String, t0: Time, t1: Time },
+    Contact { eff: String, t0: Time, t1: Time, rest: bool },
+    Step { eff: String, t0: Time, t1: Time, by: [Len; 2], lift: Len },
     Reach { eff: String, t0: Time, t1: Time, anchor: Option<String>, off: [Len; 3], blend: Option<Time> },
     Lag { sels: Vec<String>, t: Time, step: bool },
     Spring { sels: Vec<String>, f: f64, z: f64 },
@@ -36,6 +37,8 @@ enum Tok { W(String), LB, RB, LP, RP, Sep }
 fn tokenize(src: &str) -> Vec<Tok> {
     let mut out = vec![];
     for line in src.lines() {
+        // lines copied from `show` start with "#N "; accept them
+        let line = { let t = line.trim_start(); match t.strip_prefix('#') { Some(r) => { let d = r.chars().take_while(|c| c.is_ascii_digit()).count(); if d > 0 && r[d..].starts_with(' ') { &r[d..] } else { line } } None => line } };
         let line = { let mut q = false; let mut end = line.len(); for (i, c) in line.char_indices() { if c == '"' { q = !q; } else if c == '#' && !q { end = i; break; } } &line[..end] };
         let mut cur = String::new();
         let flush = |cur: &mut String, out: &mut Vec<Tok>| { if !cur.is_empty() { out.push(Tok::W(std::mem::take(cur))); } };
@@ -148,7 +151,19 @@ impl P {
                 }
                 Stmt::At { t, pose, ease, overshoot, settle, only }
             }
-            "contact" => { let eff = self.word("effector")?; let (t0, t1) = self.range()?; Stmt::Contact { eff, t0, t1 } }
+            "contact" => { let eff = self.word("effector")?; let (t0, t1) = self.range()?; let rest = self.eat_word("rest"); Stmt::Contact { eff, t0, t1, rest } }
+            "step" => {
+                let eff = self.word("effector")?;
+                let (t0, t1) = self.range()?;
+                self.expect_word("by")?;
+                if self.peek() != Some(&Tok::LP) { return Err("step needs 'by (LEFT FWD)'".into()); }
+                self.i += 1;
+                let by = [self.len("step left")?, self.len("step forward")?];
+                if self.peek() != Some(&Tok::RP) { return Err("expected ')' after 2 step distances (left fwd)".into()); }
+                self.i += 1;
+                let lift = if self.eat_word("lift") { self.len("lift")? } else { Len { v: 0.04, meters: false } };
+                Stmt::Step { eff, t0, t1, by, lift }
+            }
             "reach" => {
                 let eff = self.word("effector")?;
                 let (t0, t1) = self.range()?;
@@ -211,7 +226,7 @@ impl P {
                 Stmt::Layer { name, t0, t1, from, speed, gain, contacts }
             }
             "mark" => { let t = self.time()?; Stmt::Mark { t, name: self.word("marker name")? } }
-            other => return Err(format!("unknown statement '{other}' (clip pose at contact reach lag spring shake osc wave mark ref layer)")),
+            other => return Err(format!("unknown statement '{other}' (clip pose at contact step reach lag spring shake osc wave mark ref layer)")),
         };
         self.end()?;
         Ok(s)

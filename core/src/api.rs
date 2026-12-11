@@ -131,7 +131,11 @@ pub fn call(tool: &str, a: &Value) -> Result<String, String> {
             let c = build(&sv, &lines(&dir))?;
             match tool {
                 "report" => { let r = checks::analyse(&sv, &c, Some(&c), "report"); Ok(if as_json { r.to_string() } else { checks::text(&r) }) }
-                "look" => { let t = lang::parse_time(a["time"].as_str().unwrap_or("0s"))?; Ok(checks::look(&sv, &c, (t.secs(c.fps) * c.fps).round() as usize)) }
+                "look" => {
+                    let mut out = vec![];
+                    for t in a["time"].as_str().unwrap_or("0s").split(',') { let t = lang::parse_time(t.trim())?; out.push(checks::look(&sv, &c, (t.secs(c.fps) * c.fps).round() as usize)); }
+                    Ok(out.join("\n\n"))
+                }
                 "export" => { let out = s(a, "out")?; wr(Path::new(out), &sv.export(&c).to_string())?; Ok(format!("wrote {out}: {} frames", c.frames.len())) }
                 "svg" => { let out = s(a, "out")?; let fr = parse_times(a, &c)?; wr(Path::new(out), &crate::svg::sheet(&sv, &c, &fr))?; Ok(format!("wrote {out}: frames {:?}, front and side views", fr)) }
                 "host_apply" => {
@@ -201,9 +205,9 @@ pub const TOOLS: &[(&str, &str, &[(&str, &str, bool)])] = &[
     ("op", "Append one or more statements to the script. Returns the numeric report: what moved, foot slide, penetration, contact gaps, joint limits, velocity, balance. A failed op changes nothing.", &[("session", "session name", false), ("text", "statement(s) in the motion language", true), ("json", "true for JSON report", false)]),
     ("set", "Replace statement #n.", &[("session", "session name", false), ("n", "statement number", true), ("text", "new statement", true)]),
     ("del", "Delete statement #n.", &[("session", "session name", false), ("n", "statement number", true)]),
-    ("show", "Show the numbered script.", &[("session", "session name", false)]),
+    ("show", "Show the numbered script. The output is itself a valid script.", &[("session", "session name", false)]),
     ("report", "Recompute the checks for the whole clip.", &[("session", "session name", false), ("json", "true for JSON", false)]),
-    ("look", "Numeric view of one frame: joint positions and active joint values.", &[("session", "session name", false), ("time", "e.g. 0.8s or 24f", true)]),
+    ("look", "Numeric view of one or more frames: joint positions, solved knee and elbow flex, lean, which IK pins are active, and authored joint values.", &[("session", "session name", false), ("time", "e.g. 0.8s or 24f, or a comma list 0.5s,0.9s", true)]),
     ("undo", "Undo the last change.", &[("session", "session name", false)]),
     ("checkpoint", "Save the script under a name.", &[("session", "session name", false), ("name", "checkpoint name", true)]),
     ("rollback", "Restore a checkpoint.", &[("session", "session name", false), ("name", "checkpoint name", true)]),

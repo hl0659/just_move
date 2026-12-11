@@ -1,0 +1,24 @@
+#1 clip drunk_stagger fps 30 len 4s base stand
+#2 contact foot.L 0s..1.0s
+#3 contact foot.R 0s..1.4s
+#4 at 0.45s { root x -0.05m; torso side -8; head side 6; hips side 3 } ease inout
+#5 at 0.95s { root x 0.05m drop 0.02m; torso side 9; head side -7; hips side -3 } ease inout
+#6 at 1.0s { upper_leg.L swing 0 spread 0; lower_leg.L bend 0 }
+#7 at 1.15s { upper_leg.L swing 22 spread 22; lower_leg.L bend 45 }
+#8 at 1.3s { upper_leg.L swing 0 spread 16; lower_leg.L bend 5; root x 0.24m drop 0.05m; torso side 16 } ease in
+#9 contact foot.L 1.3s..4s
+#10 at 1.3s { upper_leg.R swing 0 spread 0; lower_leg.R bend 0 }
+#11 at 1.4s { upper_leg.R swing 0 spread 20; lower_leg.R bend 0; root x 0.27m drop 0.04m }
+#12 at 1.58s { upper_leg.R swing 25 spread 8; lower_leg.R bend 50 }
+#13 at 1.75s { upper_leg.R swing 6 spread -4; lower_leg.R bend 12; root x 0.44m drop 0.03m; torso side 4; head side 8 } ease in
+#14 contact foot.R 1.75s..4s
+#15 at 1.75s { upper_arm.L raise -70 swing 4; upper_arm.R raise -60 swing 4; lower_arm bend 14 }
+#16 at 2.3s { root x 0.63m drop 0.15m; torso side 28 bend 14; hips side 6; head side 14 bend 10; upper_arm.L raise -15 swing 25; upper_arm.R raise 35 swing -10; lower_arm.L bend 40; lower_arm.R bend 25 } ease out
+#17 at 2.5s { root x 0.65m drop 0.17m; torso side 30 bend 16 }
+#18 at 2.9s { root x 0.44m drop 0.05m; torso side -7 bend 4; hips side 0; head side -8 bend 0; upper_arm.L raise -55 swing 10; upper_arm.R raise -40 swing 8; lower_arm.L bend 30; lower_arm.R bend 30 } ease inout
+#19 at 3.25s { root x 0.48m drop 0.012m; torso side 0 bend 0; head side 0 bend 0; upper_arm raise -76 swing 4; lower_arm bend 14 } ease inout overshoot 0.1
+#20 at 3.45s { shoulder raise 0; upper_chest bend 0; head bend 0; jaw open 0 }
+#21 at 3.55s { shoulder raise 16; upper_chest bend -9; head bend -12; jaw open 12; upper_arm raise -70; lower_arm bend 24 } ease snap
+#22 at 3.8s { shoulder raise 0; upper_chest bend 0; head bend 3; jaw open 0; upper_arm raise -76; lower_arm bend 14 } ease out
+#23 spring arms f 2.5 z 0.35
+#24 lag head 0.06s

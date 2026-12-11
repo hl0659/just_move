@@ -226,7 +226,7 @@ pub fn analyse(s: &Solver, c: &Compiled, prev: Option<&Compiled>, op: &str) -> V
         }
     };
     json!({
-        "format": "jm.report/1", "ok": true, "op": op,
+        "format": "jm.report/1", "ok": true, "op": op, "humanoid": !s.canon.is_empty(),
         "clip": {"name": c.name, "frames": n, "fps": c.fps, "seconds": r3((n - 1) as f64 / c.fps)},
         "delta": delta,
         "checks": {
@@ -263,7 +263,7 @@ pub fn text(r: &Value) -> String {
     let lims = c["joint_limits"].as_array().cloned().unwrap_or_default();
     let ls = if lims.is_empty() { "0".to_string() } else { format!("{} ({})", c["joint_limit_count"], lims.iter().map(|x| format!("{}.{} {} vs {} @f{}", x["bone"].as_str().unwrap_or(""), x["dof"].as_str().unwrap_or(""), x["value"], x["limit"], x["frame"])).collect::<Vec<_>>().join("; ")) };
     s += &format!("limits: {ls}\n");
-    let com = match c["com_margin_m"].as_object() { Some(o) => format!("margin {}m @f{}{}", o["min"], o["frame"], if o["min"].as_f64().unwrap_or(0.0) < 0.0 { " (outside support)" } else { "" }), None => "no ground support".into() };
+    let com = match c["com_margin_m"].as_object() { Some(o) => format!("margin {}m @f{}{}", o["min"], o["frame"], if o["min"].as_f64().unwrap_or(0.0) < 0.0 { " (outside support)" } else { "" }), None => if r["humanoid"] == false { "n/a (creature rig)".into() } else { "no ground support".into() } };
     let air = if c["airborne_frames"].as_u64().unwrap_or(0) > 0 { format!(", airborne {}f", c["airborne_frames"]) } else { String::new() };
     s += &format!("vel: {}deg/s {} @f{} | com: {com}{air}\n", c["max_ang_vel"]["deg_s"], c["max_ang_vel"]["bone"].as_str().unwrap_or(""), c["max_ang_vel"]["frame"]);
     let hits = c["self_hits"].as_array().cloned().unwrap_or_default();
@@ -284,9 +284,27 @@ pub fn look(s: &Solver, c: &Compiled, f: usize) -> String {
     }
     if s.canon.is_empty() {
         if let Some(b) = s.root_bone { let p = fr.heads[b]; out += &format!("root {} ({:.2} {:.2} {:.2})\n", s.rig.bones[b].name, p.x, -p.y, p.z - s.rig.ground_z); }
-        for (name, ch) in s.chains.iter().take(24) { let b = s.driven[*ch.last().unwrap()].bone; let p = s.tail(fr, b); out += &format!("chain:{name} tip ({:.2} {:.2} {:.2})\n", p.x, -p.y, p.z - s.rig.ground_z); }
+        for (name, ch) in s.chains.iter().take(24) {
+            let pts: Vec<String> = ch.iter().map(|&d| fr.heads[s.driven[d].bone]).chain([s.tail(fr, s.driven[*ch.last().unwrap()].bone)]).map(|p| format!("({:.2} {:.2} {:.2})", p.x, -p.y, p.z - s.rig.ground_z)).collect();
+            out += &format!("chain:{name} joints root to tip: {}\n", pts.join(" "));
+        }
     }
     if let Some(&d) = s.canon.get("head") { let b = s.driven[d].bone; let fwd = fr.w[b] * DVec3::new(0.0, -1.0, 0.0); out += &format!("head faces (left {:.2} fwd {:.2} up {:.2})\n", fwd.x, -fwd.y, fwd.z); }
+    // solved limb flex (after IK), which the authored values below do not show
+    let mut flex = vec![];
+    for (u, l, e, label) in [("upper_arm", "lower_arm", "hand", "elbow"), ("upper_leg", "lower_leg", "foot", "knee")] { for sfx in [".L", ".R"] {
+        if let (Some(&a), Some(&b), Some(&cc)) = (s.canon.get(&format!("{u}{sfx}")), s.canon.get(&format!("{l}{sfx}")), s.canon.get(&format!("{e}{sfx}"))) {
+            let (pa, pb, pc) = (fr.heads[s.driven[a].bone], fr.heads[s.driven[b].bone], fr.heads[s.driven[cc].bone]);
+            flex.push(format!("{label}{sfx} {:.0}", (pb - pa).normalize_or_zero().dot((pc - pb).normalize_or_zero()).clamp(-1.0, 1.0).acos().to_degrees()));
+        }
+    } }
+    if !flex.is_empty() { out += &format!("solved flex (deg): {}\n", flex.join(" ")); }
+    if let (Some(&h), Some(&t)) = (s.canon.get("hips"), s.canon.get("head")) {
+        let v = (fr.heads[s.driven[t].bone] - fr.heads[s.driven[h].bone]).normalize_or_zero();
+        out += &format!("body lean from vertical: {:.0} deg (toward left {:.2} fwd {:.2})\n", v.z.clamp(-1.0, 1.0).acos().to_degrees(), v.x, -v.y);
+    }
+    let pinned: Vec<String> = fr.ik.iter().map(|(n, w, _)| format!("{n} {:.0}%", w * 100.0)).collect();
+    if !pinned.is_empty() { out += &format!("IK active: {}\n", pinned.join(" ")); }
     let mut vals: Vec<String> = vec![];
     for (ch, v) in &c.chans { if v[f].abs() > 0.5 || (ch.0 == ROOT && v[f].abs() > 0.001) { vals.push(format!("{}={:.*}", s.chan_name(*ch), if ch.0 == ROOT { 3 } else { 0 }, v[f])); } }
     let fingers: Vec<&String> = vals.iter().filter(|v| matches!(v.split('_').next(), Some("index" | "middle" | "ring" | "little" | "thumb"))).collect();

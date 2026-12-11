@@ -261,3 +261,23 @@ fn video_thread_fixture_layers_onto_real_rigs() {
         assert!(travel > 0.5 * s.rig.height, "{name}: the walk does not travel ({travel} m)");
     }
 }
+
+#[test]
+fn step_moves_a_plant_and_contacts_join() {
+    let s = solver("xbot");
+    let c = build(&s, "clip sidestep fps 30 len 2s\ncontact foot.R 0s..2s rest\ncontact foot.L 0s..0.5s rest\nstep foot.L 0.5s..0.9s by (0.06 0.03) lift 0.05\ncontact foot.L 0.9s..2s\nat 0.4s { root up -0.04 }\nat 0.9s { root x 0.03 up -0.04 }\nat 1.5s { hips twist 20; torso bend 20 }");
+    let rest = s.rig.bones[s.driven[s.canon["foot.L"]].bone].head;
+    let h = s.rig.height;
+    assert!((pos(&s, &c, 10, "foot.L") - rest).length() < 1e-3, "rest contact should hold the rest position");
+    let mid = pos(&s, &c, 21, "foot.L");
+    assert!(mid.z > rest.z + 0.03 * h, "the stepping foot should lift");
+    let want = rest + DVec3::new(0.06 * h, -0.03 * h, 0.0);
+    for f in [27, 40, 60] { assert!((pos(&s, &c, f, "foot.L") - want).length() < 2e-3, "after the step the foot should stay on its new plant at f{f}"); }
+    let r = checks::analyse(&s, &c, None, "test");
+    assert!(r["checks"]["contact_gaps"].as_array().unwrap().is_empty(), "{}", r["checks"]["contact_gaps"]);
+    for sl in r["checks"]["foot_slide_m"].as_array().unwrap() { assert!(sl["max"].as_f64().unwrap() < 0.002, "slide {sl}"); }
+    // numbered `show` output parses to the same statements
+    let a = lang::parse("clip t fps 30 len 1s\nat 0.5s { head bend 10 }").unwrap();
+    let b = lang::parse("#1 clip t fps 30 len 1s\n#2 at 0.5s { head bend 10 }\n# a real comment").unwrap();
+    assert_eq!(a.iter().map(|x| &x.0).collect::<Vec<_>>(), b.iter().map(|x| &x.0).collect::<Vec<_>>());
+}

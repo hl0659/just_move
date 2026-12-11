@@ -23,7 +23,7 @@ fn main() {
     let mut i = 1;
     while i < args.len() {
         let x = &args[i];
-        let key = match x.as_str() { "-s" => Some("session".to_string()), "-o" => Some("out".to_string()), k if k.starts_with("--") => Some(k[2..].to_string()), _ => None };
+        let key = match x.as_str() { "-s" => Some("session".to_string()), "-o" => Some("out".to_string()), "-n" => Some("n".to_string()), k if k.starts_with("--") => Some(k[2..].to_string()), _ => None };
         match key {
             Some(k) if k == "json" => { a.insert(k, json!(true)); }
             Some(k) => { i += 1; match args.get(i) { Some(v) => { a.insert(k, json!(v)); } None => { eprintln!("ERR --{k} needs a value"); std::process::exit(2); } } }
@@ -41,7 +41,7 @@ fn main() {
 }
 
 fn usage() {
-    println!("jm: text-to-motion core. Commands:\n  mcp                      run the MCP server on stdio");
+    println!("jm: text-to-motion core.\nUsage: jm COMMAND [-s SESSION] [MAIN ARGUMENT] [--option value]. Options marked * are required; the main\nargument (statement text, rig path, time, name) can be given bare, e.g.  jm op -s roar 'at 1s {{ head bend 20 }}'\n  jm set -s roar 7 'at 1s ...'    jm look -s roar 0.5s,0.9s    jm new -s roar rig.json\nCommands:\n  mcp          run the MCP server on stdio");
     for (n, d, p) in api::TOOLS { println!("  {n:<12} {d}\n               {}", p.iter().map(|x| format!("--{}{}", x.0, if x.2 { "*" } else { "" })).collect::<Vec<_>>().join(" ")); }
     println!("  compile      one-shot: --script* --rig* [--profile] [--out clip.json] [--svg sheet.svg]\n  demo_rig     write a synthetic test rig: --style mixamo|ue --out*\nSessions live in ./.jm/<session> (or $JM_HOME).");
 }

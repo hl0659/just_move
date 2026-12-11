@@ -368,9 +368,19 @@ pub fn load_ref(path: &std::path::Path) -> Result<RefData, String> {
 struct LayerC { data: std::rc::Rc<RefData>, t0: f64, t1: f64, from: f64, speed: f64, gain: f64, scale: f64 }
 
 #[derive(Clone)]
-enum Goal { Pin, Reach { anchor: Option<usize>, off: DVec3 } }
+enum Goal { Pin { rest: bool }, Step { off: DVec3, lift: f64 }, Reach { anchor: Option<usize>, off: DVec3 } }
 #[derive(Clone)]
-struct Interval { t0: f64, t1: f64, goal: Goal, blend: f64 }
+struct Interval { t0: f64, t1: f64, goal: Goal, blend: f64, p0: DVec3, p1: DVec3, joined_prev: bool, joined_next: bool }
+impl Interval {
+    fn new(t0: f64, t1: f64, goal: Goal, blend: f64) -> Interval { Interval { t0, t1, goal, blend, p0: DVec3::ZERO, p1: DVec3::ZERO, joined_prev: false, joined_next: false } }
+    /// Where a pinned or stepping effector should be at time t.
+    fn at(&self, t: f64) -> DVec3 {
+        match &self.goal {
+            Goal::Step { lift, .. } => { let u = ((t - self.t0) / (self.t1 - self.t0)).clamp(0.0, 1.0); let e = u * u * (3.0 - 2.0 * u); self.p0.lerp(self.p1, e) + DVec3::Z * *lift * (std::f64::consts::PI * u).sin() }
+            _ => self.p0,
+        }
+    }
+}
 enum EffKind { TwoBone { upper: usize, lower: usize, end: usize, foot: bool }, Chain { bones: Vec<usize>, ground: bool } }
 struct Effector { name: String, kind: EffKind, intervals: Vec<Interval> }
 
@@ -520,7 +530,7 @@ impl Solver {
                     if t < 0.0 || t > total + 1e-9 { warnings.push(format!("#{}: key at {t:.2}s is outside the clip (0..{total:.2}s)", si + 1)); }
                     ats.push(PendingAt { t, vals, full, ease: ease.clone(), overshoot: *overshoot, settle: settle.map_or(0.3, |s| s.secs(fps)).max(0.02), only });
                 }
-                Stmt::Contact { eff, t0, t1 } | Stmt::Reach { eff, t0, t1, .. } => {
+                Stmt::Contact { eff, t0, t1, .. } | Stmt::Step { eff, t0, t1, .. } | Stmt::Reach { eff, t0, t1, .. } => {
                     let kind = if let Some(cn) = eff.strip_prefix("chain:") {
                         let Some(bones) = self.chains.get(cn) else { warnings.push(format!("#{}: chain '{cn}' is not on this rig; ignored", si + 1)); continue };
                         let last = self.driven[*bones.last().unwrap()].bone;
@@ -542,9 +552,14 @@ impl Solver {
                             let a = match anchor { None => None, Some(a) => match self.canon.get(a).map(|&d| self.driven[d].bone).or(a.strip_prefix("bone:").and_then(|n| self.rig.find(n))) { Some(b) => Some(b), None => return Err(ctx(format!("reach anchor '{a}' is not a mapped canonical bone or bone:NAME"))) } };
                             let m = |l: &Len| if l.meters { l.v } else { l.v * self.rig.height };
                             // offsets are given as (left, forward, up)
-                            Interval { t0, t1, goal: Goal::Reach { anchor: a, off: DVec3::new(m(&off[0]), -m(&off[1]), m(&off[2])) }, blend: blend.map_or(0.15, |b| b.secs(fps)) }
+                            Interval::new(t0, t1, Goal::Reach { anchor: a, off: DVec3::new(m(&off[0]), -m(&off[1]), m(&off[2])) }, blend.map_or(0.15, |b| b.secs(fps)))
                         }
-                        _ => { contacts.push(ContactOut { effector: eff.clone(), bone: self.rig.bones[end_bone].name.clone(), start: frame_of(t0), end: frame_of(t1) }); Interval { t0, t1, goal: Goal::Pin, blend: 0.1 } }
+                        Stmt::Step { by, lift, .. } => {
+                            let m = |l: &Len| if l.meters { l.v } else { l.v * self.rig.height };
+                            Interval::new(t0, t1, Goal::Step { off: DVec3::new(m(&by[0]), -m(&by[1]), 0.0), lift: m(lift) }, 0.1)
+                        }
+                        Stmt::Contact { rest, .. } => { contacts.push(ContactOut { effector: eff.clone(), bone: self.rig.bones[end_bone].name.clone(), start: frame_of(t0), end: frame_of(t1) }); Interval::new(t0, t1, Goal::Pin { rest: *rest }, 0.1) }
+                        _ => unreachable!(),
                     };
                     match effs.iter_mut().find(|e| e.name == *eff) { Some(e) => e.intervals.push(iv), None => effs.push(Effector { name: eff.clone(), kind, intervals: vec![iv] }) }
                 }
@@ -623,7 +638,7 @@ impl Solver {
             let get = |n: &str| self.canon.get(&format!("{n}{sfx}")).copied();
             let (Some(upper), Some(lower), Some(end)) = (get(u), get(l), get(base)) else { continue };
             contacts.push(ContactOut { effector: eff.clone(), bone: self.rig.bones[self.driven[end].bone].name.clone(), start: frame_of(ca), end: frame_of(cb) });
-            let iv = Interval { t0: ca, t1: cb, goal: Goal::Pin, blend: 0.07 };
+            let iv = Interval::new(ca, cb, Goal::Pin { rest: false }, 0.07);
             match effs.iter_mut().find(|e| e.name == eff) { Some(e) => e.intervals.push(iv), None => effs.push(Effector { name: eff.clone(), kind: EffKind::TwoBone { upper, lower, end, foot }, intervals: vec![iv] }) }
         }
         // keys: full poses key every touched channel
@@ -723,6 +738,31 @@ impl Solver {
         // IK pass
         let hips_rest = self.root_bone.map_or(DVec3::ZERO, |b| self.rig.bones[b].head);
         let origin = DVec3::new(hips_rest.x, hips_rest.y, self.rig.ground_z);
+        // Resolve where each pin and step lands, in time order, so a contact that follows a step (or
+        // another contact) continues from where that one ended instead of from the FK pose.
+        for e in effs.iter_mut() {
+            e.intervals.sort_by(|a, b| a.t0.partial_cmp(&b.t0).unwrap());
+            let (eb, snap, tip) = match &e.kind {
+                EffKind::TwoBone { end, foot, .. } => (self.driven[*end].bone, *foot, false),
+                EffKind::Chain { bones, ground } => (self.driven[*bones.last().unwrap()].bone, *ground, true),
+            };
+            let rb = &self.rig.bones[eb];
+            let rest_pt = if tip { rb.tail } else { rb.head };
+            let fk_pt = |fi: usize| { let mut p = if tip { fk_all[fi].1[eb] + fk_all[fi].0[eb] * (rb.tail - rb.head) } else { fk_all[fi].1[eb] }; if snap { p.z = rest_pt.z; } p };
+            let mut prev: Option<(f64, DVec3)> = None;
+            for i in 0..e.intervals.len() {
+                let joined = prev.filter(|(t1, _)| e.intervals[i].t0 - *t1 <= 2.5 / fps);
+                let start = joined.map_or_else(|| fk_pt(frame_of(e.intervals[i].t0)), |x| x.1);
+                let iv = &mut e.intervals[i];
+                iv.joined_prev = joined.is_some();
+                match &iv.goal {
+                    Goal::Pin { rest } => { iv.p0 = if *rest { rest_pt } else { start }; iv.p1 = iv.p0; prev = Some((iv.t1, iv.p1)); }
+                    Goal::Step { off, .. } => { iv.p0 = start; iv.p1 = start + *off; prev = Some((iv.t1, iv.p1)); }
+                    Goal::Reach { .. } => prev = None,
+                }
+                if joined.is_some() && i > 0 { e.intervals[i - 1].joined_next = true; }
+            }
+        }
         let mut frames = Vec::with_capacity(nframes);
         for f in 0..nframes {
             let t = f as f64 / fps;
@@ -731,11 +771,11 @@ impl Solver {
             let mut over: Vec<Option<DQuat>> = vec![None; nd];
             let mut ik = vec![];
             for e in &effs {
-                let Some(iv) = e.intervals.iter().find(|iv| t >= iv.t0 - 1e-9 && t <= iv.t1 + 1e-9) else { continue };
+                let Some(iv) = e.intervals.iter().rev().find(|iv| t >= iv.t0 - 1e-9 && t <= iv.t1 + 1e-9) else { continue };
                 let mut wgt: f64 = 1.0;
                 if iv.blend > 1e-6 {
-                    if iv.t0 > 1e-6 { wgt = wgt.min((t - iv.t0) / iv.blend); }
-                    if iv.t1 < total - 1e-6 { wgt = wgt.min((iv.t1 - t) / iv.blend); }
+                    if iv.t0 > 1e-6 && !iv.joined_prev { wgt = wgt.min((t - iv.t0) / iv.blend); }
+                    if iv.t1 < total - 1e-6 && !iv.joined_next { wgt = wgt.min((iv.t1 - t) / iv.blend); }
                 }
                 let wgt = { let x = wgt.clamp(0.0, 1.0); x * x * (3.0 - 2.0 * x) };
                 let f0 = frame_of(iv.t0);
@@ -743,11 +783,9 @@ impl Solver {
                     EffKind::TwoBone { upper, lower, end, foot } => {
                         let (ub, lb, eb) = (self.driven[*upper].bone, self.driven[*lower].bone, self.driven[*end].bone);
                         let (target, orient) = match &iv.goal {
-                            Goal::Pin => {
-                                let mut p = fk_all[f0].1[eb];
-                                let mut o = wfk_all[f0][*end];
-                                if *foot { p.z = self.rig.bones[eb].head.z; o = yaw_only(o); }
-                                (p, o)
+                            Goal::Pin { .. } | Goal::Step { .. } => {
+                                let o = wfk_all[f0][*end];
+                                (iv.at(t), if *foot { yaw_only(o) } else { o })
                             }
                             Goal::Reach { anchor, off } => (anchor.map_or(origin, |a| heads[a]) + *off, wfk[*end]),
                         };
@@ -767,9 +805,9 @@ impl Solver {
                         let span = self.rig.bones[lb].tail - self.rig.bones[lb].head;
                         let keep_end = bones.len() >= 3;
                         let tip_of = |fi: usize| fk_all[fi].1[lb] + fk_all[fi].0[lb] * span;
-                        let end_orient = match &iv.goal { Goal::Pin => wfk_all[f0][*bones.last().unwrap()], _ => wfk[*bones.last().unwrap()] };
+                        let end_orient = match &iv.goal { Goal::Pin { .. } | Goal::Step { .. } => wfk_all[f0][*bones.last().unwrap()], _ => wfk[*bones.last().unwrap()] };
                         let target = match &iv.goal {
-                            Goal::Pin => { let mut p = tip_of(f0); if *ground { p.z = self.rig.bones[lb].tail.z; } p }
+                            Goal::Pin { .. } | Goal::Step { .. } => { let _ = ground; iv.at(t) }
                             Goal::Reach { anchor, off } => anchor.map_or(origin, |a| heads[a]) + *off,
                         };
                         let (resid, m) = if keep_end {

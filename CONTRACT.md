@@ -274,7 +274,8 @@ shake head twist amp 5 freq 9 0.8s..1.6s
 lag lower_arm,hand 0.05s
 spring chain:tail f 2.5 z 0.3
 reach hand.L 1.0s..1.4s to head+(0.1 -0.1 0.0)
-contact chain:fore.L 0s..3s
+contact chain:fore.L 0s..3s rest
+step foot.L 1s..1.3s by (0.15 0)
 at 1s { chain:tail bend 40; bone:"jaw lower" bend -30 }
 ```
 
@@ -313,5 +314,5 @@ A failed op changes nothing and returns `ok: false` with a one-line error naming
   - Section 5: `canonical` may be `chain:NAME[i]`; only moving bones get tracks.
   - Section 6: bridge extension methods listed.
   - Section 7: optional `contacts` and `keys`; how root motion is scaled; `--ref_out`.
-  - Section 8: `bone:NAME`, `chain:NAME[i]`, chain effectors, `ref` / `layer`.
+  - Section 8: `bone:NAME`, `chain:NAME[i]`, chain effectors, `ref` / `layer`, `step`, `contact ... rest`.
   - Section 9: report also carries `joint_limit_count` and `airborne_frames`.
