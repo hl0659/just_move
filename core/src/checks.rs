@@ -252,6 +252,7 @@ pub fn analyse(s: &Solver, c: &Compiled, prev: Option<&Compiled>, op: &str) -> V
             "self_hits": hits.iter().take(3).map(|x| x.1.clone()).collect::<Vec<_>>(),
         },
         "warnings": c.warnings,
+        "physics": c.physics,
     })
 }
 
@@ -281,6 +282,7 @@ pub fn text(r: &Value) -> String {
     s += &format!("vel: {}deg/s {} @f{} | com: {com}{air}\n", c["max_ang_vel"]["deg_s"], c["max_ang_vel"]["bone"].as_str().unwrap_or(""), c["max_ang_vel"]["frame"]);
     let hits = c["self_hits"].as_array().cloned().unwrap_or_default();
     if !hits.is_empty() { s += &format!("hits: {}\n", hits.iter().map(|x| format!("{}x{} {}m @f{}", x["a"].as_str().unwrap_or(""), x["b"].as_str().unwrap_or(""), x["depth_m"], x["frame"])).collect::<Vec<_>>().join(", ")); }
+    if let Some(p) = r["physics"].as_str() { s += &format!("physics: {p}\n"); }
     let w = r["warnings"].as_array().cloned().unwrap_or_default();
     s += &format!("warn: {}", if w.is_empty() { "none".to_string() } else { w.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join(" | ") });
     s
