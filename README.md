@@ -27,6 +27,11 @@ is driven through named bone chains.
     $J op -s demo 'clip wave fps 30 len 2s'
     $J op -s demo 'at 0.6s { upper_arm.R raise 60; lower_arm.R bend 70 }'
     $J look -s demo 0.6s
+    $J render -s demo --out wave.png                    # shaded contact sheet, no Blender, about 0.2 s
+    $J compile ../examples/feral_roar.jm --rig tests/rigs/rig_cesium_man.json \
+       --mesh tests/meshes/mesh_cesium_man.json --png roar.png   # same, on the real skinned mesh
+
+![Feral roar on Cesium Man, drawn by the core with no Blender](examples/renders/feral_roar_cesium_man_mesh.png)
 
 `jm help` prints the language reference; `jm` alone lists every command.
 

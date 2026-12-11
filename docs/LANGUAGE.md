@@ -16,8 +16,14 @@ Command line form: `jm COMMAND -s SESSION [main argument] [--option value]`, for
 2. `op "clip NAME fps 30 len 3s base stand"` first, then contacts, poses and keys, one `op` at a time.
 3. Read each report. Fix what it flags with `set N "..."`, `del N` or `undo`.
 4. `look 0.9s` (or `look 0.5s,0.9s,1.3s`) gives joint positions, solved knee and elbow flex, body
-   lean and which pins are active, as numbers; `svg` or `host_render` gives pictures. `show` prints
-   the numbered script, which is itself a valid script file.
+   lean and which pins are active, as numbers. `show` prints the numbered script, which is itself a
+   valid script file.
+   **Look at it:** `render` draws a shaded contact sheet with no Blender in about 0.2 s: one column
+   per time, one row per view, labelled with frame and time, left side blue and right side red on
+   the mannequin. `render --times 0s,0.6s,1.1s --views front,side,three_quarter --size 256 --out x.png`
+   (views: front, back, side, side_r, three_quarter, top). It draws a capsule mannequin unless
+   `host_mesh` has fetched the rig's real mesh once, then it draws the real character.
+   `host_render` is the slower Blender render with materials; `svg` is a stick-figure sheet.
 5. `checkpoint NAME` before experiments, `rollback NAME` to return.
 6. `host_apply` bakes it in Blender (or `export` writes the clip file).
 

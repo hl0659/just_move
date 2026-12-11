@@ -1,4 +1,4 @@
-# Just Move contract (v1.1)
+# Just Move contract (v1.2)
 
 Owner: the Rust core thread. Siblings (Blender bridge, video-to-motion) build against this file as it
 stands on `main`. Any change is announced in the **Changelog** at the bottom, never made silently.
@@ -301,6 +301,30 @@ max_ang_vel {deg_s, bone, frame}, com_margin_m {min, frame}, self_hits [{a, b, d
 
 A failed op changes nothing and returns `ok: false` with a one-line error naming the token.
 
+## 10. Mesh `jm.mesh/1` and review without Blender (v1.2)
+
+The core draws shaded PNG contact sheets itself (`jm render`, MCP `jm_render` returns the image), so a
+model can look at a motion with no Blender running. With no mesh it draws a mannequin of capsules on
+the bones. With a mesh it skins the real character (linear blend, top 4 weights).
+
+Bridge method `mesh.export`, params `{"armature": "...", "max_triangles": 30000, "path": optional}`.
+The bridge always writes a file and returns `{"path", "vertices", "triangles", "bones", "note", "bytes"}`.
+The file holds:
+
+```json
+{"format": "jm.mesh/1", "name": "Armature",
+ "vertices": [[x, y, z], ...],
+ "triangles": [[a, b, c], ...],
+ "skin": {"bones": ["bone name", ...], "indices": [[i, i, i, i], ...], "weights": [[w, w, w, w], ...]},
+ "note": "free text: base mesh, thinning, ..."}
+```
+
+Vertices are rest positions in the same space as `jm.rig/1`. All meshes bound to the armature are
+merged, base mesh without modifiers. `indices` point into `skin.bones`; weights are normalised and
+padded with weight 0. Over `max_triangles` the bridge keeps an evenly spaced subset of triangles
+(holes, not decimation) and says so in `note`. `jm host_mesh` stores the file in the session; after
+that `jm render` needs no Blender.
+
 ## Changelog
 
 - v1 (2026-12-11): first version.
@@ -316,3 +340,4 @@ A failed op changes nothing and returns `ok: false` with a one-line error naming
   - Section 7: optional `contacts` and `keys`; how root motion is scaled; `--ref_out`.
   - Section 8: `bone:NAME`, `chain:NAME[i]`, chain effectors, `ref` / `layer`, `step`, `contact ... rest`.
   - Section 9: report also carries `joint_limit_count` and `airborne_frames`.
+- v1.2 (2026-12-11), additive: section 10, `jm.mesh/1`, bridge method `mesh.export`, core `render`.

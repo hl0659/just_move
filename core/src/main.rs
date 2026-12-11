@@ -5,6 +5,7 @@ mod compile;
 mod demo;
 mod lang;
 mod mcp;
+mod render;
 mod rig;
 mod svg;
 #[cfg(test)]

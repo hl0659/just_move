@@ -84,6 +84,29 @@ fn parse_times(a: &Value, c: &Compiled) -> Result<Vec<usize>, String> {
     }
 }
 
+fn render_png(sv: &Solver, c: &Compiled, a: &Value, mesh_path: Option<PathBuf>) -> Result<(Vec<u8>, String), String> {
+    let frames = parse_times(a, c)?;
+    let views: Vec<String> = a["views"].as_str().unwrap_or("front,side,three_quarter").split(',').map(|v| v.trim().to_string()).collect();
+    let size = a["size"].as_u64().or(a["size"].as_str().and_then(|x| x.parse().ok())).unwrap_or(256) as usize;
+    let mesh = match mesh_path.filter(|p| p.exists() && a["mannequin"] != true && a["mannequin"] != "true") {
+        Some(p) => Some(crate::render::Mesh::from_json(&serde_json::from_str(&rd(&p)?).map_err(|e| format!("{}: {e}", p.display()))?, sv)?),
+        None => None,
+    };
+    let png = crate::render::sheet(sv, c, &crate::render::Options { frames: &frames, views: &views, size, mesh: mesh.as_ref() })?;
+    let what = match &mesh { Some(m) => format!("skinned mesh, {} triangles{}", m.tris.len(), if m.note.trim().is_empty() { String::new() } else { format!(" ({})", m.note.trim()) }), None => "bone mannequin (no mesh in this session; host_mesh fetches the real one)".to_string() };
+    Ok((png, format!("{} columns = frames {:?}, rows = {}; {what}", frames.len(), frames, views.join(", "))))
+}
+
+/// Render for the MCP server, which returns the image itself.
+pub fn render_bytes(a: &Value) -> Result<(Vec<u8>, String), String> {
+    let dir = sdir(a);
+    let sv = solver(&dir)?;
+    let c = build(&sv, &lines(&dir))?;
+    let out = render_png(&sv, &c, a, Some(dir.join("mesh.json")))?;
+    if let Some(p) = a["out"].as_str() { fs::write(p, &out.0).map_err(|e| e.to_string())?; }
+    Ok(out)
+}
+
 pub fn call(tool: &str, a: &Value) -> Result<String, String> {
     let dir = sdir(a);
     let as_json = a["json"] == true || a["json"] == "true";
@@ -126,6 +149,23 @@ pub fn call(tool: &str, a: &Value) -> Result<String, String> {
             }
         }
         "show" => Ok(lines(&dir).iter().enumerate().map(|(i, l)| format!("#{} {l}", i + 1)).collect::<Vec<_>>().join("\n")),
+        "render" => {
+            let out = s(a, "out")?;
+            let sv = solver(&dir)?;
+            let c = build(&sv, &lines(&dir))?;
+            let (png, what) = render_png(&sv, &c, a, Some(a["mesh"].as_str().map(PathBuf::from).unwrap_or(dir.join("mesh.json"))))?;
+            fs::write(out, &png).map_err(|e| format!("cannot write {out}: {e}"))?;
+            Ok(format!("wrote {out}: {what}"))
+        }
+        "host_mesh" => {
+            let mut p = json!({"max_triangles": a["max_triangles"].as_u64().unwrap_or(30000)});
+            if let Some(arm) = a["armature"].as_str() { p["armature"] = json!(arm); }
+            let mut r = bridge("mesh.export", p)?;
+            if let Some(path) = r["path"].as_str() { r = serde_json::from_str(&rd(Path::new(path))?).map_err(|e| format!("mesh file is not valid JSON: {e}"))?; }
+            let m = crate::render::Mesh::from_json(&r, &solver(&dir)?)?;
+            wr(&dir.join("mesh.json"), &r.to_string())?;
+            Ok(format!("mesh stored for this session: {} vertices, {} triangles. {}", m.verts.len(), m.tris.len(), m.note.trim()))
+        }
         "report" | "look" | "export" | "svg" | "host_apply" | "host_render" => {
             let sv = solver(&dir)?;
             let c = build(&sv, &lines(&dir))?;
@@ -179,6 +219,7 @@ pub fn call(tool: &str, a: &Value) -> Result<String, String> {
             let c = sv.compile(&stmts)?;
             if let Some(out) = a["out"].as_str() { wr(Path::new(out), &sv.export(&c).to_string())?; }
             if let Some(out) = a["ref_out"].as_str() { wr(Path::new(out), &sv.export_ref(&c).to_string())?; }
+            if let Some(out) = a["png"].as_str() { let (png, _) = render_png(&sv, &c, a, a["mesh"].as_str().map(PathBuf::from))?; fs::write(out, &png).map_err(|e| e.to_string())?; }
             if let Some(out) = a["svg"].as_str() { wr(Path::new(out), &crate::svg::sheet(&sv, &c, &parse_times(a, &c)?))?; }
             let r = checks::analyse(&sv, &c, None, "compile");
             Ok(if as_json { r.to_string() } else { checks::text(&r) })
@@ -211,6 +252,8 @@ pub const TOOLS: &[(&str, &str, &[(&str, &str, bool)])] = &[
     ("undo", "Undo the last change.", &[("session", "session name", false)]),
     ("checkpoint", "Save the script under a name.", &[("session", "session name", false), ("name", "checkpoint name", true)]),
     ("rollback", "Restore a checkpoint.", &[("session", "session name", false), ("name", "checkpoint name", true)]),
+    ("render", "Shaded contact sheet with no Blender: one column per time, one row per view. Uses the rig's real skinned mesh if host_mesh has fetched it, else a bone mannequin. Over MCP the image is returned directly.", &[("session", "session name", false), ("out", "output .png path", false), ("times", "comma list like 0s,0.5s,1s (default: 6 evenly spaced)", false), ("views", "comma list: front,back,side,side_r,three_quarter,top (default front,side,three_quarter)", false), ("size", "pixels per cell (default 256)", false), ("mannequin", "true to force the bone mannequin", false)]),
+    ("host_mesh", "Fetch the rig's skinned mesh from Blender once, so render can draw the real character without Blender afterwards.", &[("session", "session name", false), ("armature", "armature name", false), ("max_triangles", "default 30000", false)]),
     ("svg", "Write a stick-figure contact sheet (front and side views) without Blender.", &[("session", "session name", false), ("out", "output .svg path", true), ("times", "comma list like 0s,0.5s,1s", false)]),
     ("export", "Write the clip as jm.clip/1 JSON.", &[("session", "session name", false), ("out", "output path", true)]),
     ("host_apply", "Bake the clip onto the armature in Blender as an action and verify joint positions against the core.", &[("session", "session name", false), ("armature", "armature name", false), ("action", "action name", false), ("start_frame", "scene start frame (default 1)", false)]),

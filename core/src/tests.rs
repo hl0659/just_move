@@ -296,3 +296,53 @@ fn layer_covers_the_last_frame() {
     assert!(c.frames[n - 1].ik.len() >= 1, "pins dropped on the last frame");
     assert!(!c.warnings.iter().any(|w| w.contains("twist") || w.contains("head_top")), "{:?}", c.warnings);
 }
+
+fn png_size(b: &[u8]) -> (u32, u32) {
+    assert_eq!(&b[..8], &[0x89, b'P', b'N', b'G', 13, 10, 26, 10], "not a PNG");
+    (u32::from_be_bytes(b[16..20].try_into().unwrap()), u32::from_be_bytes(b[20..24].try_into().unwrap()))
+}
+
+#[test]
+fn shaded_sheet_renders_any_rig_without_blender() {
+    for (rig, script) in [("rigify", "feral_roar.jm"), ("demo_wolf", "creature_roar.jm")] {
+        let s = solver(rig);
+        let c = build(&s, &example(script));
+        let views = vec!["front".to_string(), "side".to_string()];
+        let png = crate::render::sheet(&s, &c, &crate::render::Options { frames: &[0, c.frames.len() / 2, c.frames.len() - 1], views: &views, size: 96, mesh: None }).unwrap();
+        assert_eq!(png_size(&png), (3 * 96, 2 * 96), "{rig}");
+        // The picture must change when the pose does: a sheet of the rest frame only differs.
+        let still = crate::render::sheet(&s, &c, &crate::render::Options { frames: &[0, 0, 0], views: &views, size: 96, mesh: None }).unwrap();
+        assert_ne!(png, still, "{rig}: moving and still sheets are identical");
+    }
+}
+
+#[test]
+fn real_skinned_mesh_follows_the_bones() {
+    // Cesium Man's own mesh (3273 vertices), exported once with Blender as jm.mesh/1.
+    let s = solver("cesium_man");
+    let p = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/meshes/mesh_cesium_man.json");
+    let m = crate::render::Mesh::from_json(&serde_json::from_str(&std::fs::read_to_string(p).unwrap()).unwrap(), &s).unwrap();
+    assert_eq!((m.verts.len(), m.tris.len()), (3273, 4672));
+    let c = build(&s, "clip t fps 30 len 1s base tpose\nat 1s { upper_arm.L raise 60; lower_arm.L bend 90; upper_leg.R swing 50 }");
+    let last = c.frames.len() - 1;
+    let posed = m.posed_at(&s, &c.frames[last]);
+    // Every vertex bound mostly to one bone must keep its distance to that bone's head.
+    let (mut checked, mut worst) = (0, 0.0f64);
+    for (i, inf) in m.skin.iter().enumerate() {
+        if let Some(&(b, w)) = inf.iter().find(|x| x.1 > 0.98) {
+            let d0 = (m.verts[i] - s.rig.bones[b].head).length();
+            let d1 = (posed[i] - c.frames[last].heads[b]).length();
+            worst = worst.max((d0 - d1).abs());
+            checked += 1;
+        }
+    }
+    assert!(checked > 500, "only {checked} rigid vertices");
+    assert!(worst < 1e-6, "rigidly bound vertices drifted {worst} m from their bone");
+    // And the left hand's vertices must actually have moved with the arm.
+    let hand = s.driven[s.canon["hand.L"]].bone;
+    let moved = m.skin.iter().enumerate().filter(|(_, inf)| inf.iter().any(|x| x.0 == hand && x.1 > 0.9)).map(|(i, _)| (posed[i] - m.verts[i]).length()).fold(0.0f64, f64::max);
+    assert!(moved > 0.1, "hand vertices moved only {moved} m");
+    let views = vec!["three_quarter".to_string()];
+    let png = crate::render::sheet(&s, &c, &crate::render::Options { frames: &[last], views: &views, size: 128, mesh: Some(&m) }).unwrap();
+    assert_eq!(png_size(&png), (128, 128));
+}

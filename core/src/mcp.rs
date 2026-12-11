@@ -33,6 +33,12 @@ pub fn serve() {
                 let args = req["params"].get("arguments").cloned().unwrap_or(json!({}));
                 let tool = name.strip_prefix("jm_").unwrap_or(name);
                 if !api::TOOLS.iter().any(|t| t.0 == tool) { Err((-32602, format!("unknown tool '{name}'"))) }
+                else if tool == "render" {
+                    match api::render_bytes(&args) {
+                        Ok((png, what)) => Ok(json!({"content": [{"type": "image", "data": b64(&png), "mimeType": "image/png"}, {"type": "text", "text": what}], "isError": false})),
+                        Err(e) => Ok(json!({"content": [{"type": "text", "text": format!("ERR {e}")}], "isError": true})),
+                    }
+                }
                 else {
                     let (text, is_err) = match api::call(tool, &args) { Ok(t) => (t, false), Err(e) => (format!("ERR {e}"), true) };
                     Ok(json!({"content": [{"type": "text", "text": text}], "isError": is_err}))
@@ -46,4 +52,17 @@ pub fn serve() {
         let _ = writeln!(out, "{msg}");
         let _ = out.flush();
     }
+}
+
+fn b64(data: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(data.len() * 4 / 3 + 4);
+    for ch in data.chunks(3) {
+        let n = (ch[0] as u32) << 16 | (*ch.get(1).unwrap_or(&0) as u32) << 8 | *ch.get(2).unwrap_or(&0) as u32;
+        out.push(T[(n >> 18) as usize & 63] as char);
+        out.push(T[(n >> 12) as usize & 63] as char);
+        out.push(if ch.len() > 1 { T[(n >> 6) as usize & 63] as char } else { '=' });
+        out.push(if ch.len() > 2 { T[n as usize & 63] as char } else { '=' });
+    }
+    out
 }
