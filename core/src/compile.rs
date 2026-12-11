@@ -888,7 +888,7 @@ impl Solver {
                         let hint = if *foot { self.canon.get("hips").map_or(DQuat::IDENTITY, |&h| wfk[h]) * DVec3::new(0.0, -1.0, 0.0) }
                             else { DVec3::new(0.0, 1.0, -0.4).normalize() };
                         let (a, b, resid) = two_bone(heads[ub], heads[lb], heads[eb], target, hint);
-                        if *foot && !matches!(iv.goal, Goal::Reach { .. }) {
+                        if *foot && matches!(iv.goal, Goal::Pin { .. }) {
                             let rest = (self.rig.bones[eb].head - self.rig.bones[ub].head).length();
                             if rest > 1e-6 { legs.push((e.name.clone(), ((target - heads[ub]).length() / rest).min(1.0))); }
                         }
@@ -914,7 +914,7 @@ impl Solver {
                             let goal_head = heads[lb].lerp(goal_head, wgt);
                             let hs: Vec<DVec3> = bones.iter().map(|&d| heads[self.driven[d].bone]).collect();
                             let (m, r) = shape_ik(&hs, goal_head).unwrap_or_else(|| fabrik(&hs, goal_head));
-                            if *ground && !matches!(iv.goal, Goal::Reach { .. }) {
+                            if *ground && matches!(iv.goal, Goal::Pin { .. }) {
                                 let rest = (self.rig.bones[lb].head - self.rig.bones[self.driven[bones[0]].bone].head).length();
                                 if rest > 1e-6 { legs.push((e.name.clone(), ((goal_head - hs[0]).length() / rest).min(1.0))); }
                             }
