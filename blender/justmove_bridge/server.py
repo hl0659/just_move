@@ -48,7 +48,8 @@ def m_render_views(p):
     return render.render_views(_arm(p), frames=p.get("frames"), views=p.get("views"),
                                size=p.get("size", 512), sheet=p.get("sheet", True),
                                engine=p.get("engine", "auto"), out_dir=p.get("out_dir"),
-                               shading=p.get("shading", "clay"), samples=p.get("samples", 8))
+                               shading=p.get("shading", "clay"), samples=p.get("samples", 8),
+                               sheet_format=p.get("sheet_format", "png"))
 
 
 def m_pose_readback(p):
@@ -70,6 +71,14 @@ def m_snapshot_list(p):
 
 def m_snapshot_restore(p):
     return snapshot.restore(_arm(p), p.get("id"))
+
+
+def m_rig_build(p):
+    desc = p.get("rig")
+    if isinstance(desc, str):
+        with open(desc, "r", encoding="utf-8") as fh:
+            desc = json.load(fh)
+    return rig.build(desc, p.get("name"))
 
 
 def m_file_open(p):
@@ -106,6 +115,7 @@ METHODS = {
     "snapshot.take": m_snapshot_take,
     "snapshot.list": m_snapshot_list,
     "snapshot.restore": m_snapshot_restore,
+    "rig.build": m_rig_build,
     "file.open": m_file_open,
     "file.save": m_file_save,
 }

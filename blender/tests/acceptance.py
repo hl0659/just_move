@@ -39,12 +39,20 @@ def main():
     os.makedirs(a.out, exist_ok=True)
     report = {}
     for key in a.rigs or rigs.ALL:
+        built = None
+        if key.endswith(".json"):
+            # a rig that exists only as a jm.rig/1 description: build its bones
+            built, key = key, os.path.basename(key)[len("rig_"):-len(".json")]
         hits = glob.glob(os.path.join(a.clips, f"*_{key}.clip.json"))
         if not hits:
             report[key] = {"error": "no clip for this rig"}
             continue
         clip = json.load(open(hits[0]))
-        arm = rigs.load(key)
+        if built:
+            bpy.ops.wm.read_factory_settings(use_empty=True)
+            arm = call("rig.build", rig=built)["armature"]
+        else:
+            arm = rigs.load(key)
         n = clip["frame_count"]
         res = call("clip.apply", clip=clip, armature=arm, start_frame=1, ik=a.ik)
         marks = [1 + int(m["frame"]) for m in clip.get("markers") or []]
@@ -55,8 +63,8 @@ def main():
             rest = [f for f in frames if f not in keep]
             frames = sorted(keep | set(rest[::2]))[:8]
         rr = call("render.views", armature=arm, frames=frames, views=["front", "side", "three_quarter"],
-                  size=a.size, out_dir=os.path.join(a.out, "_tmp_" + key))
-        sheet = os.path.join(a.out, f"{clip['name']}_{key}.png")
+                  size=a.size, out_dir=os.path.join(a.out, "_tmp_" + key), sheet_format="jpg")
+        sheet = os.path.join(a.out, f"{clip['name']}_{key}.jpg")
         os.replace(rr["images"][0]["path"], sheet)
         try:
             os.rmdir(os.path.join(a.out, "_tmp_" + key))
@@ -68,7 +76,10 @@ def main():
             b = c["bone"]
             fam = [b] + [x.name for x in ob.data.bones[b].children_recursive if x.use_deform]
             groups[c["effector"]] = fam
-        m = call("mesh.measure", armature=arm, frames=list(range(1, n + 1)), groups=groups)
+        if built:
+            m = {"skipped": "bones only, no mesh to measure", "body": None, "groups": None}
+        else:
+            m = call("mesh.measure", armature=arm, frames=list(range(1, n + 1)), groups=groups)
         entry = {
             "clip": os.path.basename(hits[0]),
             "apply": {k: v for k, v in res.items() if k != "props_set"},
@@ -87,6 +98,9 @@ def main():
             if res.get(k):
                 print("  ", k, json.dumps(res[k])[:1200], flush=True)
         print("   mesh:", json.dumps({"body": m["body"], "groups": m["groups"]})[:900], flush=True)
+        for nn in rr.get("notes") or []:
+            print("   render note:", nn)
+        entry["render_notes"] = rr.get("notes")
     with open(os.path.join(a.out, "report.json"), "w") as fh:
         json.dump(report, fh, indent=1)
 

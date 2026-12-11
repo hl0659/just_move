@@ -152,3 +152,38 @@ def describe(arm):
             "warnings": warnings,
         },
     }
+
+
+def build(desc, name=None):
+    """rig.build (bridge extension): make an armature from a jm.rig/1 object.
+    For trying clips on a rig that exists only as a description (tests, the
+    core's synthetic creatures). Bones only, no mesh."""
+    if desc.get("format") != "jm.rig/1":
+        raise ValueError("expected a jm.rig/1 object")
+    data = bpy.data.armatures.new(name or desc.get("name") or "Armature")
+    ob = bpy.data.objects.new(data.name, data)
+    bpy.context.scene.collection.objects.link(ob)
+    bpy.context.view_layer.objects.active = ob
+    bpy.ops.object.mode_set(mode='EDIT')
+    try:
+        made = {}
+        for b in desc["bones"]:
+            eb = data.edit_bones.new(b["name"])
+            head, tail = Vector(b["head"]), Vector(b["tail"])
+            length = max((tail - head).length, 0.01)
+            eb.head = head
+            eb.tail = head + Vector((0, length, 0))
+            m = Matrix(b["rest"]).to_4x4()
+            m.translation = head
+            eb.matrix = m
+            eb.length = length
+            eb.use_deform = b.get("deform", True)
+            made[b["name"]] = eb
+        for b in desc["bones"]:
+            if b.get("parent"):
+                made[b["name"]].parent = made[b["parent"]]
+                made[b["name"]].use_connect = False
+                made[b["name"]].use_inherit_rotation = b.get("inherit_rotation", True)
+    finally:
+        bpy.ops.object.mode_set(mode='OBJECT')
+    return {"armature": ob.name, "bones": len(data.bones)}

@@ -175,6 +175,25 @@ def test_measure():
           f"a hand moved into the chest is detected (deepest {best['max_depth_m']} m, {best['verts']} hand vertices inside)")
 
 
+def test_build_and_stick():
+    """rig.build round trip, and the stick-figure preview used when no mesh is bound."""
+    print("== rig.build + stick preview", flush=True)
+    desc = json.load(open(os.path.join(HERE, "fixtures", "rig_cesium_man.json")))
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    b = call("rig.build", rig=desc)
+    back = {x["name"]: x for x in call("rig.describe", armature=b["armature"])["bones"]}
+    import numpy as np
+    err = max(float(np.abs(np.array(x["head"]) - np.array(back[x["name"]]["head"])).max()) for x in desc["bones"])
+    rerr = max(float(np.abs(np.array(x["rest"]) - np.array(back[x["name"]]["rest"])).max()) for x in desc["bones"])
+    check(err < 1e-4 and rerr < 1e-4, f"rig.build then rig.describe gives the same heads and rest axes (max diff {max(err, rerr):.1e})")
+    clip = synth.make_clip(call("rig.describe", armature=b["armature"]), frames=8, name="stick")
+    res = call("clip.apply", clip=clip, armature=b["armature"])
+    check(res["verify_max_error_m"] < 0.001, "clip applies and verifies on the built rig")
+    r = call("render.views", armature=b["armature"], frames=[1, 5], views=["front", "side"], size=128, out_dir=os.path.join(OUT, "stick"))
+    check(os.path.getsize(r["images"][0]["path"]) > 2000 and r["notes"], "stick-figure preview renders and says it is a stick figure")
+    check(not [m for m in bpy.data.meshes if m.name.startswith("JM_preview")], "stick preview left no meshes behind")
+
+
 def test_addon():
     print("== add-on", flush=True)
     import justmove_bridge
@@ -278,6 +297,7 @@ if __name__ == "__main__":
             results.append({"rig": k, "crashed": str(e)})
     if not argv:
         test_measure()
+        test_build_and_stick()
         test_addon()
         test_headless()
     test_errors()

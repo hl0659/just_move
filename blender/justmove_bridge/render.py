@@ -64,7 +64,7 @@ def _stick_mesh(arm, name):
             continue
         m3 = (mw @ pb.matrix).to_3x3().normalized()
         x, z = m3.col[0], m3.col[2]
-        r = min(L * 0.12, 0.04)
+        r = min(L * 0.2, 0.05)
         mid = h + (t - h) * 0.2
         base = len(verts)
         verts += [h, mid + x * r, mid + z * r, mid - x * r, mid - z * r, t]
@@ -118,13 +118,13 @@ def _write_png(arr, path):
     img = bpy.data.images.new("jm_sheet", w, h, alpha=True)
     img.pixels.foreach_set(arr.astype(np.float32).ravel())
     img.filepath_raw = path
-    img.file_format = 'PNG'
+    img.file_format = 'JPEG' if path.lower().endswith((".jpg", ".jpeg")) else 'PNG'
     img.save()
     bpy.data.images.remove(img)
 
 
 def render_views(arm, frames=None, views=None, size=512, sheet=True, engine="auto",
-                 out_dir=None, shading="clay", samples=8):
+                 out_dir=None, shading="clay", samples=8, sheet_format="png"):
     t0 = time.time()
     user_scene = bpy.context.scene
     if not frames:
@@ -212,7 +212,6 @@ def render_views(arm, frames=None, views=None, size=512, sheet=True, engine="aut
             stick_ob = bpy.data.objects.new("JM_preview_stick", me)
             tmp.collection.objects.link(stick_ob)
             made["objects"].append(stick_ob)
-            made["meshes"].append(me)
         # floor
         fs = max(ext.x, ext.y, 1.0) * 3
         fme = bpy.data.meshes.new("JM_preview_floor")
@@ -254,7 +253,6 @@ def render_views(arm, frames=None, views=None, size=512, sheet=True, engine="aut
                 new.materials.append(clay)
                 stick_ob.data = new
                 bpy.data.meshes.remove(old)
-                made["meshes"] = [m for m in made["meshes"] if m.name != "JM_preview_stick"] + [new]
             for v in views:
                 d = VIEWS[v].normalized()
                 cob.location = center - d * (radius * 3 + 2)
@@ -288,7 +286,8 @@ def render_views(arm, frames=None, views=None, size=512, sheet=True, engine="aut
                     y0 = (rows - 1 - r) * (size + gap)   # image rows are bottom-up
                     x0 = c * (size + gap)
                     canvas[y0:y0 + size, x0:x0 + size] = tile
-            sheet_path = os.path.join(out_dir, f"sheet_f{frames[0]:04d}-{frames[-1]:04d}.png")
+            ext = "jpg" if str(sheet_format).lower() in ("jpg", "jpeg") else "png"
+            sheet_path = os.path.join(out_dir, f"sheet_f{frames[0]:04d}-{frames[-1]:04d}.{ext}")
             _write_png(canvas, sheet_path)
             for p in tiles.values():
                 try:
@@ -299,6 +298,8 @@ def render_views(arm, frames=None, views=None, size=512, sheet=True, engine="aut
                               "rows_frames": frames, "cols_views": views, "tile": size}]
     finally:
         bpy.data.scenes.remove(tmp)
+        for me in [m for m in bpy.data.meshes if m.name.startswith("JM_preview_stick")]:
+            made["meshes"].append(me)
         for o in made["objects"]:
             if o.name in bpy.data.objects:
                 bpy.data.objects.remove(o)

@@ -1,0 +1,12 @@
+schema_version = "1.0.0"
+id = "justmove_bridge"
+version = "0.1.0"
+name = "Just Move Bridge"
+tagline = "Socket bridge so an LLM can animate any rig through the jm core"
+maintainer = "Just Move contributors"
+type = "add-on"
+blender_version_min = "4.2.0"
+license = ["SPDX:GPL-3.0-or-later"]
+[permissions]
+network = "Listens on 127.0.0.1 for the local jm core"
+files = "Writes preview renders to a temp folder"

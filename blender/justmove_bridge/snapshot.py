@@ -57,6 +57,7 @@ def take(arm, label=""):
         "token": token,
         "slot": slot_name,
         "frame_range": [sc.frame_start, sc.frame_end, sc.frame_current],
+        "fps": [sc.render.fps, sc.render.fps_base],
         "pose": pose,
     })
     _store(arm, snaps)
@@ -124,7 +125,7 @@ def restore(arm, sid=None):
             arm.animation_data.action = None
     now = arm.animation_data.action if arm.animation_data else None
     if cur is not None and cur != now and cur.users == 0 and not cur.use_fake_user and (
-            cur.name.startswith("JM_") or cur.name.endswith(".undone")):
+            cur.get("jm_created") or cur.name.endswith(".undone")):
         removed_action = cur.name
         bpy.data.actions.remove(cur)
     for name, e in snap["pose"].items():
@@ -143,6 +144,10 @@ def restore(arm, sid=None):
             except Exception:
                 pass
     sc = bpy.context.scene
+    for mk in [m for m in sc.timeline_markers if m.name.startswith("JM:")]:
+        sc.timeline_markers.remove(mk)
+    if snap.get("fps"):
+        sc.render.fps, sc.render.fps_base = snap["fps"]
     sc.frame_start, sc.frame_end = snap["frame_range"][0], snap["frame_range"][1]
     sc.frame_set(snap["frame_range"][2])
     kept = [s for s in snaps if s["id"] < sid]

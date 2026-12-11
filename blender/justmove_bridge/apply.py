@@ -171,6 +171,7 @@ def _new_action(arm, name, replace):
             # snapshots hold their own copies, so the old one can go
             bpy.data.actions.remove(old)
     act = bpy.data.actions.new(name)
+    act["jm_created"] = True
     if arm.animation_data is None:
         arm.animation_data_create()
     arm.animation_data.action = act
