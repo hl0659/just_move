@@ -25,15 +25,51 @@ VIEWS = {
 }
 
 
+_ENGINE_ALIASES = {
+    "cycles": "CYCLES",
+    "workbench": "BLENDER_WORKBENCH",
+    "blender_workbench": "BLENDER_WORKBENCH",
+    "eevee": "BLENDER_EEVEE",
+    "blender_eevee": "BLENDER_EEVEE",
+    "blender_eevee_next": "BLENDER_EEVEE_NEXT",
+}
+
+
 def pick_engine(engine="auto"):
-    if engine and engine != "auto":
-        return engine
+    if engine and str(engine).lower() != "auto":
+        return _ENGINE_ALIASES.get(str(engine).strip().lower(), engine)
     env = os.environ.get("JM_RENDER_ENGINE")
     if env:
-        return env
+        return _ENGINE_ALIASES.get(env.strip().lower(), env)
     # Workbench needs a GPU context. Background Blender on a machine without
     # one exits hard when asked for it, so headless falls back to Cycles on CPU.
     return "CYCLES" if bpy.app.background else "BLENDER_WORKBENCH"
+
+
+def _companion_armatures(arm):
+    """Find companion armatures parented to or constrained to `arm` (e.g. a split
+    MetaHuman head rig following the body rig) so previews render the whole character."""
+    out = []
+    for o in bpy.data.objects:
+        if o == arm or o.type != 'ARMATURE' or o.hide_render:
+            continue
+        linked = (o.parent == arm)
+        if not linked:
+            for c in o.constraints:
+                if getattr(c, "target", None) == arm:
+                    linked = True
+                    break
+        if not linked and o.pose:
+            for pb in o.pose.bones:
+                for c in pb.constraints:
+                    if getattr(c, "target", None) == arm:
+                        linked = True
+                        break
+                if linked:
+                    break
+        if linked:
+            out.append(o)
+    return out
 
 
 def _eval_points(objs, dg):
@@ -138,7 +174,15 @@ def render_views(arm, frames=None, views=None, size=512, sheet=True, engine="aut
     out_dir = out_dir or tempfile.mkdtemp(prefix="jm_render_")
     os.makedirs(out_dir, exist_ok=True)
     eng = pick_engine(engine)
-    meshes = [m for m in rigmod.bound_meshes(arm) if not m.hide_render]
+    companions = _companion_armatures(arm)
+    arms = [arm] + companions
+    seen_m = set()
+    meshes = []
+    for a in arms:
+        for m in rigmod.bound_meshes(a):
+            if not m.hide_render and m.name not in seen_m:
+                seen_m.add(m.name)
+                meshes.append(m)
     stick = not meshes
     notes = []
     if stick:
@@ -200,8 +244,9 @@ def render_views(arm, frames=None, views=None, size=512, sheet=True, engine="aut
         if not stick:
             for m in meshes:
                 tmp.collection.objects.link(m)
-            # the armature must be in the scene's depsgraph for the deformation to evaluate
-            tmp.collection.objects.link(arm)
+            # the armature (and any constrained companion rigs) must be in the scene's depsgraph
+            for a in arms:
+                tmp.collection.objects.link(a)
             if shading == "clay":
                 tmp.view_layers[0].material_override = clay
             else:
