@@ -126,6 +126,12 @@ impl Solver {
             };
         }
         if let Some(name) = sel.strip_prefix("chain:") {
+            // chain:leg.*[1] = that bone of both sides
+            if let Some((base, idx)) = name.strip_suffix(']').and_then(|n| n.split_once('[')).and_then(|(b, i)| b.strip_suffix(".*").map(|b| (b, i))) {
+                let mut out = vec![];
+                for sfx in [".L", ".R"] { out.extend(self.resolve(&format!("chain:{base}{sfx}[{idx}]"), warn)?.0); }
+                return Ok((out, true));
+            }
             if let Some(base) = name.strip_suffix(".*") {
                 let mut out = vec![];
                 for sfx in [".L", ".R"] { out.extend(self.resolve(&format!("chain:{base}{sfx}"), warn)?.0); }
@@ -904,7 +910,12 @@ impl Solver {
                         let span = self.rig.bones[lb].tail - self.rig.bones[lb].head;
                         let keep_end = bones.len() >= 3;
                         let tip_of = |fi: usize| fk_all[fi].1[lb] + fk_all[fi].0[lb] * span;
-                        let end_orient = match &iv.goal { Goal::Pin { .. } | Goal::Step { .. } => wfk_all[f0][*bones.last().unwrap()], _ => wfk[*bones.last().unwrap()] };
+                        // a planted paw is kept flat (only its heading follows the pose), as feet are; keeping its
+                        // mid-air pitch drove the wrist under the floor on landing
+                        let end_orient = match &iv.goal {
+                            Goal::Pin { .. } | Goal::Step { .. } => { let o = wfk_all[f0][*bones.last().unwrap()]; if *ground { yaw_only(o) } else { o } }
+                            _ => wfk[*bones.last().unwrap()],
+                        };
                         let target = match &iv.goal {
                             Goal::Pin { .. } | Goal::Step { .. } => { let _ = ground; iv.at(t) }
                             Goal::Reach { anchor, off } => anchor.map_or(origin, |a| heads[a]) + *off,
