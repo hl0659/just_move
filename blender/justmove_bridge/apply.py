@@ -1,0 +1,490 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""clip.apply: write a jm.clip/1 onto a real rig.
+
+Plain rigs (deform bones are free): the clip's rot/loc go straight onto the
+pose bones, exactly as CONTRACT.md section 5 says. No math.
+
+Control rigs (Rigify and friends): the clip is written for the deform
+skeleton, but keys must land on the animator's controls. Here the bridge does
+the one piece of math the contract did not foresee: it evaluates the contract's
+own formula to get each deform bone's armature-space pose, then runs a closed
+loop per frame: set control, let Blender evaluate the rig, measure the deform
+side, correct. It needs to know only which control drives which bone, not how
+the rig is wired. Whatever error is left is reported per bone.
+"""
+import math
+import time
+import bpy
+from mathutils import Matrix, Quaternion, Vector
+
+from . import rig as rigmod
+from . import snapshot
+
+ROT_TOL = math.radians(0.02)
+POS_TOL = 2e-5
+MAX_ITERS = 8
+
+
+# ------------------------------------------------------------- rigify ------
+def rigify_controls(arm, bones):
+    """Naming-convention lookup for generated Rigify rigs.
+    Returns ({deform bone: {"control", "measure", "pos_control"}}, props, notes)."""
+    pb = arm.pose.bones
+    table, props, notes = {}, [], []
+    spine = sorted(b.name for b in pb if b.name.startswith("DEF-spine"))
+    for b in bones:
+        if not b.startswith("DEF-"):
+            continue
+        base = b[4:]
+        org = "ORG-" + base
+        measure = org if org in pb else b
+        stem, _, side = base.rpartition(".")
+        if side not in ("L", "R"):
+            stem, side = base, ""
+        suffix = ("." + side) if side else ""
+        if base.startswith("spine"):
+            cands = [base.replace("spine", "spine_fk", 1)]
+            if spine and b == spine[-1]:
+                cands.insert(0, "head")
+            cands += ["neck" if (len(spine) >= 3 and b == spine[-3]) else "", "tweak_" + base]
+        else:
+            cands = [stem + "_fk" + suffix, base, stem + "_master" + suffix]
+        ctrl = next((c for c in cands if c and c in pb), None)
+        if ctrl is None:
+            continue
+        e = {"control": ctrl, "measure": measure}
+        if base == "spine" and "torso" in pb:
+            e["pos_control"] = "torso"
+        table[b] = e
+    for p in pb:
+        if "IK_FK" in p.keys():
+            props.append({"bone": p.name, "prop": "IK_FK", "value": 1.0})
+    if props:
+        notes.append("Rigify limbs switched to FK (IK_FK=1, keyed on the first frame); "
+                     "FK controls keyed, IK controls not keyed")
+    return table, props, notes
+
+
+def resolve_controls(arm, bones, overrides=None):
+    table, props, notes = {}, [], []
+    if "rig_id" in arm.data:
+        table, props, notes = rigify_controls(arm, bones)
+    for k, v in (overrides or {}).items():
+        if isinstance(v, str):
+            v = {"control": v}
+        table[k] = dict({"measure": k}, **v)
+    unresolved = []
+    out = {}
+    for b in bones:
+        if b in table:
+            out[b] = table[b]
+        else:
+            out[b] = {"control": b, "measure": b}
+            pbone = arm.pose.bones[b]
+            if any(not c.mute for c in pbone.constraints):
+                unresolved.append(b)
+    return out, props, notes, unresolved
+
+
+# ------------------------------------------------------------- helpers -----
+def _quat(v):
+    q = Quaternion(v)
+    q.normalize()
+    return q
+
+
+def _reset_pose(arm):
+    """Contract: bones without a track stay at identity. Whatever pose or old
+    animation the file had is in the snapshot; here every bone goes to rest."""
+    moved = 0
+    for pb in arm.pose.bones:
+        if (pb.location.length > 1e-7 or abs(pb.rotation_quaternion.w - 1) > 1e-7 and pb.rotation_mode == 'QUATERNION'
+                or (pb.rotation_mode not in ('QUATERNION', 'AXIS_ANGLE') and Vector(pb.rotation_euler).length > 1e-7)
+                or (pb.scale - Vector((1, 1, 1))).length > 1e-7):
+            moved += 1
+        pb.location = (0, 0, 0)
+        pb.rotation_quaternion = (1, 0, 0, 0)
+        pb.rotation_euler = (0, 0, 0)
+        pb.rotation_axis_angle = (0, 0, 1, 0)
+        pb.scale = (1, 1, 1)
+    return moved
+
+
+def _new_action(arm, name, replace):
+    if replace:
+        old = bpy.data.actions.get(name)
+        if old is not None:
+            # snapshots hold their own copies, so the old one can go
+            bpy.data.actions.remove(old)
+    act = bpy.data.actions.new(name)
+    if arm.animation_data is None:
+        arm.animation_data_create()
+    arm.animation_data.action = act
+    return act
+
+
+def _finish_scene(clip, f0, n):
+    sc = bpy.context.scene
+    fps = float(clip.get("fps", 30))
+    sc.render.fps = max(1, int(round(fps)))
+    sc.render.fps_base = sc.render.fps / fps
+    sc.frame_start = f0
+    sc.frame_end = f0 + n - 1
+    for mk in clip.get("markers") or []:
+        nm = "JM:" + str(mk.get("name", ""))
+        old = sc.timeline_markers.get(nm)
+        if old:
+            sc.timeline_markers.remove(old)
+        sc.timeline_markers.new(nm, frame=f0 + int(mk["frame"]))
+    sc.frame_set(f0)
+
+
+def _verify(arm, clip, f0):
+    """Read back the heads the core predicted. Returns (max_err_m, worst, n)."""
+    ver = clip.get("verify") or {}
+    frames = ver.get("frames") or []
+    heads = ver.get("heads") or {}
+    if not frames or not heads:
+        return None, None, 0
+    sc = bpy.context.scene
+    mw = rigmod.frame_matrix(arm)
+    worst = {"bone": None, "frame": None, "error_m": 0.0}
+    count = 0
+    for i, f in enumerate(frames):
+        sc.frame_set(f0 + int(f))
+        for b, pts in heads.items():
+            pb = arm.pose.bones.get(b)
+            if pb is None or i >= len(pts):
+                continue
+            d = ((mw @ pb.head) - Vector(pts[i])).length
+            count += 1
+            if d >= worst["error_m"]:
+                worst = {"bone": b, "frame": f0 + int(f), "error_m": round(d, 6)}
+    sc.frame_set(f0)
+    return worst["error_m"], worst, count
+
+
+# ---------------------------------------------------------- direct path ----
+def _apply_direct(arm, tracks, n, f0, scale):
+    nkeys = 0
+    changed_modes = []
+    for t in tracks:
+        pb = arm.pose.bones[t["bone"]]
+        if pb.rotation_mode != 'QUATERNION':
+            changed_modes.append(pb.name)
+            pb.rotation_mode = 'QUATERNION'
+        rot, loc = t.get("rot"), t.get("loc")
+        for i in range(n):
+            if rot:
+                pb.rotation_quaternion = rot[min(i, len(rot) - 1)]
+                pb.keyframe_insert("rotation_quaternion", frame=f0 + i)
+                nkeys += 1
+            if loc:
+                l = loc[min(i, len(loc) - 1)]
+                pb.location = (l[0] / scale, l[1] / scale, l[2] / scale)
+                pb.keyframe_insert("location", frame=f0 + i)
+                nkeys += 1
+    return nkeys, changed_modes
+
+
+# --------------------------------------------------------- control path ----
+def _fk_targets(arm, tracks, i, scale, order, parents, tmap):
+    """Armature-space pose matrices of the described skeleton at clip frame i,
+    from the contract formula M = Mp * inv(Rp) * R * T(loc) * Rot(rot)."""
+    pose = {}
+    for b in order:
+        bone = arm.data.bones[b]
+        t = tmap.get(b)
+        basis = Matrix.Identity(4)
+        if t is not None:
+            if t.get("rot"):
+                basis = _quat(t["rot"][min(i, len(t["rot"]) - 1)]).to_matrix().to_4x4()
+            if t.get("loc"):
+                l = t["loc"][min(i, len(t["loc"]) - 1)]
+                basis = Matrix.Translation((l[0] / scale, l[1] / scale, l[2] / scale)) @ basis
+        p = parents[b]
+        if p is None:
+            pose[b] = bone.matrix_local @ basis
+        else:
+            pb = arm.data.bones[p]
+            pose[b] = pose[p] @ pb.matrix_local.inverted() @ bone.matrix_local @ basis
+    return pose
+
+
+def _key_value(pb, store):
+    m = pb.rotation_mode
+    if m == 'QUATERNION':
+        q = pb.rotation_quaternion.copy()
+        prev = store.get("prev")
+        if prev is not None and prev.dot(q) < 0:
+            q.negate()
+        store["prev"] = q
+        return "rotation_quaternion", tuple(q)
+    if m == 'AXIS_ANGLE':
+        return "rotation_axis_angle", tuple(pb.rotation_axis_angle)
+    e = pb.rotation_euler.copy()
+    prev = store.get("prev")
+    if prev is not None:
+        e.make_compatible(prev)
+    store["prev"] = e
+    return "rotation_euler", tuple(e)
+
+
+def _apply_controls(arm, tracks, n, f0, scale, table, props, notes, act_name, replace):
+    view_layer = bpy.context.view_layer
+    desc = rigmod.described_bones(arm)
+    names = {b.name for b in desc}
+    parents = {}
+    for b in desc:
+        p = rigmod.described_parent(arm, b, names)
+        parents[b.name] = p.name if p else None
+    tmap = {t["bone"]: t for t in tracks}
+    # hierarchy order over the described skeleton, limited to ancestors of tracked bones
+    needed = set()
+    for b in tmap:
+        x = b
+        while x is not None and x not in needed:
+            needed.add(x)
+            x = parents.get(x)
+    order = [b.name for b in arm.data.bones if b.name in needed]  # data.bones is parent-first
+    depth = {}
+    for b in order:
+        p = parents[b]
+        while p is not None and p not in tmap:
+            p = parents[p]
+        depth[b] = 0 if p is None else depth[p] + 1
+    levels = {}
+    for t in tracks:
+        levels.setdefault(depth[t["bone"]], []).append(t["bone"])
+    levels = [levels[k] for k in sorted(levels)]
+
+    muted = []
+    for m in rigmod.bound_meshes(arm):
+        for mod in m.modifiers:
+            if mod.type == 'ARMATURE' and mod.show_viewport:
+                mod.show_viewport = False
+                muted.append(mod)
+    prop_done = []
+    for p in props:
+        pb = arm.pose.bones.get(p["bone"])
+        if pb is None or p["prop"] not in pb.keys():
+            notes.append(f"prop {p['bone']}[{p['prop']}] not found, skipped")
+            continue
+        old = pb[p["prop"]]
+        pb[p["prop"]] = type(old)(p["value"])
+        prop_done.append(p)
+    arm.update_tag()
+
+    # a deform bone whose position must be driven: has loc, or has no tracked ancestor
+    pos_bones = {b for b in tmap if tmap[b].get("loc") or depth[b] == 0}
+    controls = []
+    loc_controls = set()
+    for t in tracks:
+        e = table[t["bone"]]
+        if e["control"] not in controls:
+            controls.append(e["control"])
+        if t["bone"] in pos_bones:
+            pc = e.get("pos_control", e["control"])
+            if pc not in controls:
+                controls.append(pc)
+            loc_controls.add(pc)
+    samples = {c: {"rot": [], "loc": [], "path": None} for c in controls}
+    stores = {c: {} for c in controls}
+    err_rot = {b: 0.0 for b in tmap}
+    err_rot_f = {b: None for b in tmap}
+    err_pos = {b: 0.0 for b in pos_bones}
+    iters_used = 0
+    updates = 0
+
+    for i in range(n):
+        pose = _fk_targets(arm, tracks, i, scale, order, parents, tmap)
+        for lvl in levels:
+            for it in range(MAX_ITERS):
+                view_layer.update()
+                updates += 1
+                moved = False
+                for b in lvl:
+                    e = table[b]
+                    meas = arm.pose.bones[e["measure"]]
+                    tq = pose[b].to_quaternion()
+                    if b in pos_bones:
+                        pctrl = arm.pose.bones[e.get("pos_control", e["control"])]
+                        dp = pose[b].translation - meas.matrix.translation
+                        if dp.length > POS_TOL:
+                            cm = pctrl.matrix.copy()
+                            cm.translation = cm.translation + dp
+                            pctrl.matrix = cm
+                            moved = True
+                            if pctrl.name != e["control"]:
+                                continue  # re-evaluate before rotating a different control
+                    dq = tq @ meas.matrix.to_quaternion().inverted()
+                    ang = dq.angle
+                    if ang > math.pi:
+                        ang = 2 * math.pi - ang
+                    if ang > ROT_TOL:
+                        ctrl = arm.pose.bones[e["control"]]
+                        cl, cq, cs = ctrl.matrix.decompose()
+                        ctrl.matrix = Matrix.LocRotScale(cl, dq @ cq, cs)
+                        moved = True
+                if not moved:
+                    break
+                iters_used = max(iters_used, it + 1)
+        view_layer.update()
+        updates += 1
+        for b in tmap:
+            meas = arm.pose.bones[table[b]["measure"]]
+            dq = pose[b].to_quaternion() @ meas.matrix.to_quaternion().inverted()
+            a = dq.angle
+            if a > math.pi:
+                a = 2 * math.pi - a
+            a = math.degrees(a)
+            if a > err_rot[b]:
+                err_rot[b], err_rot_f[b] = a, f0 + i
+            if b in pos_bones:
+                d = (pose[b].translation - meas.matrix.translation).length * scale
+                err_pos[b] = max(err_pos[b], d)
+        for c in controls:
+            pb = arm.pose.bones[c]
+            path, val = _key_value(pb, stores[c])
+            samples[c]["path"] = path
+            samples[c]["rot"].append(val)
+            samples[c]["loc"].append(tuple(pb.location))
+
+    _new_action(arm, act_name, replace)
+    nkeys = 0
+    for p in prop_done:
+        arm.pose.bones[p["bone"]].keyframe_insert(f'["{p["prop"]}"]', frame=f0)
+        nkeys += 1
+    for c in controls:
+        pb = arm.pose.bones[c]
+        s = samples[c]
+        for i in range(n):
+            setattr(pb, s["path"], s["rot"][i])
+            pb.keyframe_insert(s["path"], frame=f0 + i)
+            nkeys += 1
+            if c in loc_controls:
+                pb.location = s["loc"][i]
+                pb.keyframe_insert("location", frame=f0 + i)
+                nkeys += 1
+    for mod in muted:
+        mod.show_viewport = True
+    follow = {}
+    for b in tmap:
+        e = {"control": table[b]["control"], "rot_err_deg_max": round(err_rot[b], 3)}
+        if b in err_pos:
+            e["pos_err_m_max"] = round(err_pos[b], 5)
+        if err_rot[b] > 1.0 or err_pos.get(b, 0) > 0.002:
+            e["frame"] = err_rot_f[b]
+            follow[b] = e
+    worst_b = max(err_rot, key=lambda k: err_rot[k])
+    return nkeys, {
+        "controls_keyed": len(controls),
+        "control_follow_worst": {"bone": worst_b, "control": table[worst_b]["control"],
+                                 "deg": round(err_rot[worst_b], 3), "frame": err_rot_f[worst_b]},
+        "control_follow_over_tolerance": follow,
+        "control_follow_tolerance": {"rot_deg": 1.0, "pos_m": 0.002},
+        "solver": {"max_iters_used": iters_used, "max_iters": MAX_ITERS, "depsgraph_updates": updates},
+        "props_set": prop_done,
+    }
+
+
+# ----------------------------------------------------------------- entry ---
+def apply_clip(arm, clip, action=None, start_frame=None, replace=True, controls=None,
+               take_snapshot=True):
+    t0 = time.time()
+    if clip.get("format") != "jm.clip/1":
+        raise ValueError(f"expected format jm.clip/1, got {clip.get('format')!r}")
+    tracks = [t for t in clip.get("tracks") or [] if t.get("rot") or t.get("loc")]
+    if not tracks:
+        raise ValueError("clip has no tracks with rot or loc")
+    missing = [t["bone"] for t in tracks if t["bone"] not in arm.pose.bones]
+    if missing:
+        raise ValueError(f"clip bones not on armature {arm.name!r}: {missing[:8]}"
+                         f"{' ...' if len(missing) > 8 else ''}")
+    n = int(clip.get("frame_count") or 0)
+    longest = max(len(t.get("rot") or t.get("loc")) for t in tracks)
+    warnings = []
+    if n <= 0:
+        n = longest
+    for t in tracks:
+        for k in ("rot", "loc"):
+            if t.get(k) and len(t[k]) != n:
+                warnings.append(f"track {t['bone']} {k} has {len(t[k])} samples, clip says {n}; last sample held")
+    sc = bpy.context.scene
+    f0 = int(start_frame) if start_frame is not None else int(sc.frame_start)
+    act_name = action or ("JM_" + str(clip.get("name", "clip")))
+    scale, nonuniform = rigmod.uniform_scale(arm)
+    if nonuniform:
+        warnings.append("armature object has non-uniform scale; loc tracks may be off")
+
+    names = [t["bone"] for t in tracks]
+    table, props, notes, unresolved = resolve_controls(arm, names, controls)
+    if unresolved:
+        warnings.append(f"{len(unresolved)} constrained bones have no known control and were keyed "
+                        f"directly; constraints may override the keys: {unresolved[:6]}")
+    via_controls = any(e["control"] != b or e["measure"] != b for b, e in table.items())
+
+    snap = snapshot.take(arm, label=f"before {act_name}") if take_snapshot else None
+    extra = {}
+    if arm.animation_data is None:
+        arm.animation_data_create()
+    arm.animation_data.action = None
+    was_posed = _reset_pose(arm)
+    if was_posed:
+        notes.append(f"{was_posed} bones were posed or animated before; all bones were reset to rest first "
+                     f"(the previous state is in the snapshot)")
+    if via_controls:
+        nkeys, extra = _apply_controls(arm, tracks, n, f0, scale, table, props, notes, act_name, replace)
+        mode = "controls (closed loop)"
+    else:
+        _new_action(arm, act_name, replace)
+        nkeys, changed = _apply_direct(arm, tracks, n, f0, scale)
+        if changed:
+            notes.append(f"{len(changed)} bones switched to quaternion rotation mode")
+        mode = "direct"
+    _finish_scene(clip, f0, n)
+    vmax, vworst, vcount = _verify(arm, clip, f0)
+    if vcount == 0:
+        warnings.append("clip had no verify block; nothing was checked against the core's prediction")
+    result = {
+        "action": arm.animation_data.action.name,
+        "frames": [f0, f0 + n - 1],
+        "verify_max_error_m": vmax,
+        # extras beyond the contract
+        "verify_worst": vworst,
+        "verify_points": vcount,
+        "mode": mode,
+        "rig_family": rigmod.family(arm),
+        "tracks": len(tracks),
+        "keys_written": nkeys,
+        "snapshot": snap["snapshot"] if snap else None,
+        "notes": notes,
+        "warnings": warnings,
+        "seconds": round(time.time() - t0, 2),
+    }
+    result.update(extra)
+    return result
+
+
+def readback(arm, frames=None, bones=None):
+    """pose.readback: head positions as Blender evaluates them (constraints on)."""
+    sc = bpy.context.scene
+    if not frames:
+        frames = [sc.frame_current]
+    if not bones:
+        bones = [b.name for b in rigmod.described_bones(arm)]
+    missing = [b for b in bones if b not in arm.pose.bones]
+    if missing:
+        raise ValueError(f"bones not on armature: {missing[:8]}")
+    cur = sc.frame_current
+    mw = rigmod.frame_matrix(arm)
+    heads = {b: [] for b in bones}
+    tails = {b: [] for b in bones}
+    for f in frames:
+        sc.frame_set(int(f))
+        for b in bones:
+            pb = arm.pose.bones[b]
+            heads[b].append([round(x, 6) for x in (mw @ pb.head)])
+            tails[b].append([round(x, 6) for x in (mw @ pb.tail)])
+    sc.frame_set(cur)
+    return {"heads": heads, "tails": tails, "frames": [int(f) for f in frames]}
