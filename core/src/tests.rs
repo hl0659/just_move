@@ -412,3 +412,55 @@ fn maps_metahuman_fingers_and_ignores_correctives() {
         assert!(!prof.chains.keys().any(|k| k.contains(bad)), "corrective/helper leaked into chains: {bad} in {:?}", prof.chains.keys().collect::<Vec<_>>());
     }
 }
+
+/// Largest frame-to-frame change (degrees) of any chain bone's world rotation, and where.
+fn worst_chain_step(s: &Solver, c: &Compiled, chains: &[&str]) -> (f64, usize, String) {
+    let mut worst = (0.0, 0, String::new());
+    for name in chains {
+        for &d in &s.chains[*name] {
+            let b = s.driven[d].bone;
+            for f in 1..c.frames.len() {
+                let a = c.frames[f - 1].w[b].angle_between(c.frames[f].w[b]).to_degrees();
+                if a > worst.0 { worst = (a, f, s.rig.bones[b].name.clone()); }
+            }
+        }
+    }
+    worst
+}
+
+#[test]
+fn planted_creature_legs_fold_smoothly_in_a_deep_crouch() {
+    // Regression: Hayden's Ash Hound howl. Four planted multi-bone legs while the body drops by a
+    // fifth of its height. The chain solver used to restart FABRIK from the FK pose every frame, so
+    // at some depth the knees and hocks jumped to the other fold (70-150 degrees in one frame).
+    let s = solver("demo_wolf");
+    let legs = ["fore.L", "fore.R", "rear.L", "rear.R"];
+    for drop in [0.10, 0.16, 0.22, 0.28] {
+        let src = format!("clip crouch fps 30 len 2s base tpose\n\
+            contact chain:fore.L 0s..2s rest\ncontact chain:fore.R 0s..2s rest\n\
+            contact chain:rear.L 0s..2s rest\ncontact chain:rear.R 0s..2s rest\n\
+            at 0s {{ root up 0 }}\nat 1s {{ root up -{drop} fwd 0.04; chain:back bend 10 }} ease inout\nat 2s {{ root up 0 fwd 0; chain:back bend 0 }} ease inout");
+        let c = build(&s, &src);
+        let (deg, f, bone) = worst_chain_step(&s, &c, &legs);
+        // the body moves at most ~1.4 cm a frame here; a smooth fold turns a joint a few degrees
+        assert!(deg < 8.0, "drop {drop}: {bone} turns {deg:.1} deg between frames {} and {f}", f - 1);
+        // the paws stay planted and every knee keeps the side it bends to in the rest pose
+        for leg in legs {
+            let bones = &s.chains[leg];
+            let paw = s.driven[*bones.last().unwrap()].bone;
+            let rest = s.rig.bones[paw].tail;
+            for (fi, fr) in c.frames.iter().enumerate() {
+                let tip = s.tail(fr, paw);
+                assert!((tip - rest).length() < 2e-3, "drop {drop} {leg} f{fi}: paw slid {:.4} m", (tip - rest).length());
+                for j in 1..bones.len() - 1 {
+                    let (a, b, cc) = (s.driven[bones[j - 1]].bone, s.driven[bones[j]].bone, s.driven[bones[j + 1]].bone);
+                    let rest_n = (s.rig.bones[b].head - s.rig.bones[a].head).cross(s.rig.bones[cc].head - s.rig.bones[b].head);
+                    let now_n = (fr.heads[b] - fr.heads[a]).cross(fr.heads[cc] - fr.heads[b]);
+                    if rest_n.length() > 1e-4 && now_n.length() > 1e-4 {
+                        assert!(rest_n.dot(now_n) > 0.0, "drop {drop} {leg} f{fi}: joint {} folded the wrong way", s.rig.bones[b].name);
+                    }
+                }
+            }
+        }
+    }
+}

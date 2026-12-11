@@ -428,6 +428,71 @@ fn fabrik(orig: &[DVec3], target: DVec3) -> (Vec<DQuat>, f64) {
     (m, (p[n] - target).length())
 }
 
+/// Chain IK that keeps the chain's own shape: every joint bends further (or straightens) in its
+/// own plane by the same fraction of the bend it already has in the FK pose, then the whole chain
+/// swings to aim at the target. The answer is a continuous function of the target, so a knee or a
+/// hock can never jump to the opposite fold between frames (FABRIK can, because it restarts from
+/// the FK pose each frame and the fold it lands on depends on how far it has to compress), and no
+/// joint ever bends past straight into the other direction. `orig` are the FK joint positions,
+/// root first, with the point to place as the last entry. Returns `None` for a chain that is
+/// nearly straight in FK (a tail): it has no shape to keep, and FABRIK handles it.
+fn shape_ik(orig: &[DVec3], target: DVec3) -> Option<(Vec<DQuat>, f64)> {
+    let n = orig.len() - 1;
+    if n < 2 { return None; }
+    let segs: Vec<DVec3> = (0..n).map(|i| orig[i + 1] - orig[i]).collect();
+    if segs.iter().any(|v| v.length() < 1e-9) { return None; }
+    // bend at each interior joint j (between segment j-1 and j): axis and angle in the FK pose
+    let mut bends = vec![(DVec3::X, 0.0f64); n];
+    let mut most = 0.0f64;
+    for j in 1..n {
+        let ax = segs[j - 1].cross(segs[j]);
+        let ang = segs[j - 1].angle_between(segs[j]);
+        if ax.length() > 1e-12 && ang > 1e-6 { bends[j] = (ax.normalize(), ang); most = most.max(ang); }
+    }
+    if bends.iter().map(|b| b.1).sum::<f64>() < 2f64.to_radians() { return None; }
+    let root = orig[0];
+    let d = (target - root).length();
+    // s = -1 is straight, 0 is the FK pose; folding stops before any joint passes 165 degrees
+    let s_max = (165f64.to_radians() / most - 1.0).max(0.0);
+    let shape = |s: f64| -> (Vec<DQuat>, DVec3) {
+        let mut c = DQuat::IDENTITY;
+        let mut p = root;
+        let mut rots = Vec::with_capacity(n);
+        for i in 0..n {
+            if i > 0 && bends[i].1 > 0.0 { c = (c * DQuat::from_axis_angle(bends[i].0, bends[i].1 * s)).normalize(); }
+            rots.push(c);
+            p += c * segs[i];
+        }
+        (rots, p)
+    };
+    let err = |s: f64| (shape(s).1 - root).length() - d;
+    // the root of err(s) closest to s = 0, so the chain moves as little as it can from the FK shape
+    let steps = 96;
+    let grid: Vec<f64> = (0..=steps).map(|k| -1.0 + (s_max + 1.0) * k as f64 / steps as f64).collect();
+    let vals: Vec<f64> = grid.iter().map(|&s| err(s)).collect();
+    let mut best: Option<(f64, f64, f64)> = None; // (distance from 0, lo, hi)
+    for k in 0..steps {
+        if vals[k] == 0.0 || vals[k].signum() != vals[k + 1].signum() {
+            let dist = if grid[k] <= 0.0 && grid[k + 1] >= 0.0 { 0.0 } else { grid[k].abs().min(grid[k + 1].abs()) };
+            if best.map_or(true, |b| dist < b.0) { best = Some((dist, grid[k], grid[k + 1])); }
+        }
+    }
+    let s = match best {
+        Some((_, mut lo, mut hi)) => {
+            let flo = err(lo);
+            for _ in 0..60 { let mid = 0.5 * (lo + hi); if (err(mid) > 0.0) == (flo > 0.0) { lo = mid } else { hi = mid } }
+            0.5 * (lo + hi)
+        }
+        // out of reach (or closer than the chain can fold): take the nearest it gets
+        None => grid.iter().zip(&vals).min_by(|a, b| a.1.abs().partial_cmp(&b.1.abs()).unwrap()).map(|x| *x.0).unwrap_or(0.0),
+    };
+    let (rots, end) = shape(s);
+    let (u, v) = ((end - root).normalize_or_zero(), (target - root).normalize_or_zero());
+    let swing = if u.length() < 0.5 || v.length() < 0.5 { DQuat::IDENTITY } else { DQuat::from_rotation_arc(u, v) };
+    let m: Vec<DQuat> = rots.iter().map(|r| (swing * *r).normalize()).collect();
+    Some((m, (root + swing * (end - root) - target).length()))
+}
+
 pub struct Frame {
     pub w: Vec<DQuat>,      // world delta per rig bone
     pub heads: Vec<DVec3>,  // posed head per rig bone
@@ -822,14 +887,15 @@ impl Solver {
                             let goal_head = target - end_orient * span;
                             let goal_head = heads[lb].lerp(goal_head, wgt);
                             let hs: Vec<DVec3> = bones.iter().map(|&d| heads[self.driven[d].bone]).collect();
-                            let (m, r) = fabrik(&hs, goal_head);
+                            let (m, r) = shape_ik(&hs, goal_head).unwrap_or_else(|| fabrik(&hs, goal_head));
                             over[*bones.last().unwrap()] = Some(wfk[*bones.last().unwrap()].slerp(end_orient, wgt));
                             (r, m)
                         } else {
                             let tip = tip_of(f);
                             let mut hs: Vec<DVec3> = bones.iter().map(|&d| heads[self.driven[d].bone]).collect();
                             hs.push(tip);
-                            let (m, r) = fabrik(&hs, tip.lerp(target, wgt));
+                            let goal = tip.lerp(target, wgt);
+                            let (m, r) = shape_ik(&hs, goal).unwrap_or_else(|| fabrik(&hs, goal));
                             (r, m)
                         };
                         for (i, q) in m.iter().enumerate() { over[bones[i]] = Some((*q * wfk[bones[i]]).normalize()); }
