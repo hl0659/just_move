@@ -392,33 +392,100 @@ impl Interval {
 enum EffKind { TwoBone { upper: usize, lower: usize, end: usize, foot: bool }, Chain { bones: Vec<usize>, ground: bool } }
 struct Effector { name: String, kind: EffKind, intervals: Vec<Interval> }
 
-/// FABRIK on a chain of joints. `pts` are the FK joint positions, root first, with the point to
-/// place (tip, or the last bone's base) as the final entry. Starts from the FK pose every frame,
-/// so the answer moves smoothly with the target and returns to the authored shape when the target
-/// is where FK already put it. Returns the world rotation to apply on top of each bone's FK
-/// orientation, and the distance left to the target.
-fn fabrik(orig: &[DVec3], target: DVec3) -> (Vec<DQuat>, f64) {
+/// Rest-pose bend direction for each interior joint `1..n` of a chain, transformed by the chain
+/// parent's world delta rotation `parent_q`. Returns `None` for joints that are nearly straight in
+/// rest pose (tails, tentacles) so they stay free to bend in any direction.
+fn chain_bend_hints(rest_pts: &[DVec3], parent_q: DQuat) -> Vec<Option<DVec3>> {
+    let n = rest_pts.len().saturating_sub(1);
+    let mut hints = vec![None; rest_pts.len()];
+    for i in 1..n {
+        let a = rest_pts[i - 1];
+        let b = rest_pts[i];
+        let c = rest_pts[i + 1];
+        let span = (b - a).length() + (c - b).length();
+        let chord = (c - a).normalize_or_zero();
+        if span < 1e-6 || chord.length() < 0.5 { continue; }
+        let perp = (b - a) - chord * (b - a).dot(chord);
+        if perp.length() >= 0.03 * span {
+            hints[i] = Some((parent_q * perp.normalize()).normalize_or_zero());
+        }
+    }
+    hints
+}
+
+/// FABRIK on a chain of joints. `orig` are the FK joint positions, root first, with the point to
+/// place (tip, or the last bone's base) as the final entry. `hints` carries optional per-joint
+/// preferred bend directions (from the rig's rest pose) so quadruped elbows and knees cannot fold
+/// past straight into an inverted bend. Returns the world rotation to apply on top of each bone's
+/// FK orientation, and the distance left to the target.
+fn fabrik(orig: &[DVec3], target: DVec3, hints: &[Option<DVec3>]) -> (Vec<DQuat>, f64) {
     let n = orig.len() - 1;
     let lens: Vec<f64> = (0..n).map(|i| (orig[i + 1] - orig[i]).length()).collect();
     let total: f64 = lens.iter().sum();
     let mut p = orig.to_vec();
     let root = orig[0];
     let dist = (target - root).length();
+    let enforce_hints = |p: &mut [DVec3], bias_scale: f64| {
+        if hints.len() != p.len() { return; }
+        // Only apply a gentle minimum-bend bias when the chain has slack; when nearly straight,
+        // only reflect inversions so full extension stays smooth.
+        let slack = ((total - dist) / total.max(1e-6)).clamp(0.0, 1.0);
+        for i in 1..n {
+            let Some(h) = hints[i] else { continue };
+            let a = p[i - 1];
+            let c = p[i + 1];
+            let chord = (c - a).normalize_or_zero();
+            if chord.length() < 0.5 { continue; }
+            let hp = (h - chord * h.dot(chord)).normalize_or_zero();
+            if hp.length() < 0.5 { continue; }
+            let off = (p[i] - a) - chord * (p[i] - a).dot(chord);
+            let proj = off.dot(hp);
+            let min_bend = bias_scale * (lens[i - 1] + lens[i]) * (slack * 4.0).min(1.0);
+            if proj < 0.0 {
+                // Mirror across the chord: preserves exact segment lengths and un-inverts the joint.
+                p[i] += hp * (-2.0 * proj + min_bend);
+            } else if proj < min_bend {
+                p[i] += hp * (min_bend - proj);
+            }
+        }
+    };
     if dist >= total * 0.9999 {
         let d = (target - root).normalize_or_zero();
         for i in 0..n { p[i + 1] = p[i] + d * lens[i]; }
     } else {
+        enforce_hints(&mut p, 0.015);
         for round in 0..3 {
-            for _ in 0..40 {
+            for iter in 0..40 {
                 p[n] = target;
                 for i in (0..n).rev() { p[i] = p[i + 1] + (p[i] - p[i + 1]).normalize_or_zero() * lens[i]; }
                 p[0] = root;
                 for i in 0..n { p[i + 1] = p[i] + (p[i + 1] - p[i]).normalize_or_zero() * lens[i]; }
-                if (p[n] - target).length() < 1e-6 { break; }
+                let mut flipped = false;
+                if iter < 36 && hints.len() == p.len() {
+                    for i in 1..n {
+                        if let Some(h) = hints[i] {
+                            let chord = (p[i + 1] - p[i - 1]).normalize_or_zero();
+                            if chord.length() > 0.5 {
+                                let hp = (h - chord * h.dot(chord)).normalize_or_zero();
+                                if hp.length() > 0.5 {
+                                    let off = (p[i] - p[i - 1]) - chord * (p[i] - p[i - 1]).dot(chord);
+                                    if off.dot(hp) < 0.0 { flipped = true; break; }
+                                }
+                            }
+                        }
+                    }
+                    if flipped {
+                        enforce_hints(&mut p, 0.015);
+                    }
+                }
+                if !flipped && (p[n] - target).length() < 1e-6 { break; }
             }
             if (p[n] - target).length() < 1e-4 { break; }
-            // a perfectly straight chain cannot fold: nudge the inner joints forward and retry
-            for i in 1..n { p[i] += DVec3::new(0.0, -0.02 * total * (round + 1) as f64, 0.0); }
+            // a perfectly straight chain cannot fold: nudge inner joints along their rest bend hint
+            for i in 1..n {
+                let dir = hints.get(i).and_then(|x| *x).unwrap_or(DVec3::new(0.0, -1.0, 0.0));
+                p[i] += dir * (0.02 * total * (round + 1) as f64);
+            }
         }
     }
     let m = (0..n).map(|i| {
@@ -818,18 +885,24 @@ impl Solver {
                             Goal::Pin { .. } | Goal::Step { .. } => { let _ = ground; iv.at(t) }
                             Goal::Reach { anchor, off } => anchor.map_or(origin, |a| heads[a]) + *off,
                         };
+                        let parent_q = self.rig.bones[self.driven[bones[0]].bone].parent.map_or(DQuat::IDENTITY, |pb| fk_all[f].0[pb]);
                         let (resid, m) = if keep_end {
                             let goal_head = target - end_orient * span;
                             let goal_head = heads[lb].lerp(goal_head, wgt);
                             let hs: Vec<DVec3> = bones.iter().map(|&d| heads[self.driven[d].bone]).collect();
-                            let (m, r) = fabrik(&hs, goal_head);
+                            let rest_hs: Vec<DVec3> = bones.iter().map(|&d| self.rig.bones[self.driven[d].bone].head).collect();
+                            let hints = chain_bend_hints(&rest_hs, parent_q);
+                            let (m, r) = fabrik(&hs, goal_head, &hints);
                             over[*bones.last().unwrap()] = Some(wfk[*bones.last().unwrap()].slerp(end_orient, wgt));
                             (r, m)
                         } else {
                             let tip = tip_of(f);
                             let mut hs: Vec<DVec3> = bones.iter().map(|&d| heads[self.driven[d].bone]).collect();
                             hs.push(tip);
-                            let (m, r) = fabrik(&hs, tip.lerp(target, wgt));
+                            let mut rest_hs: Vec<DVec3> = bones.iter().map(|&d| self.rig.bones[self.driven[d].bone].head).collect();
+                            rest_hs.push(self.rig.bones[lb].tail);
+                            let hints = chain_bend_hints(&rest_hs, parent_q);
+                            let (m, r) = fabrik(&hs, tip.lerp(target, wgt), &hints);
                             (r, m)
                         };
                         for (i, q) in m.iter().enumerate() { over[bones[i]] = Some((*q * wfk[bones[i]]).normalize()); }

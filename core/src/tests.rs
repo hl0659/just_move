@@ -412,3 +412,39 @@ fn maps_metahuman_fingers_and_ignores_correctives() {
         assert!(!prof.chains.keys().any(|k| k.contains(bad)), "corrective/helper leaked into chains: {bad} in {:?}", prof.chains.keys().collect::<Vec<_>>());
     }
 }
+
+#[test]
+fn fabrik_preserves_quadruped_rest_bend_direction() {
+    // 4-bone quadruped front leg facing +Y whose elbow (front_lower) bends backward (-Y) in rest pose.
+    // Pitching the chest upward swings the FK leg forward, which used to flip the elbow past straight.
+    let id = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+    let b = |name: &str, parent: Option<&str>, h: [f64; 3], t: [f64; 3]| rig::RigBoneJson {
+        name: name.into(), parent: parent.map(str::to_string), head: h, tail: t, rest: id,
+        deform: true, connected: false, inherit_rotation: true,
+    };
+    let rj = rig::RigJson {
+        format: "jm.rig/1".into(),
+        name: "quad_leg_test".into(),
+        ground_z: Some(0.0),
+        bones: vec![
+            b("pelvis", None, [0.0, -0.42, 0.60], [0.0, -0.05, 0.60]),
+            b("spine_01", Some("pelvis"), [0.0, -0.05, 0.60], [0.0, 0.27, 0.63]),
+            b("chest", Some("spine_01"), [0.0, 0.27, 0.63], [0.0, 0.43, 0.67]),
+            b("shoulder_l", Some("chest"), [0.08, 0.33, 0.61], [0.14, 0.33, 0.51]),
+            b("front_upper_l", Some("shoulder_l"), [0.14, 0.33, 0.51], [0.14, 0.28, 0.32]),
+            b("front_lower_l", Some("front_upper_l"), [0.14, 0.28, 0.32], [0.14, 0.34, 0.07]),
+            b("front_paw_l", Some("front_lower_l"), [0.14, 0.34, 0.07], [0.14, 0.45, 0.02]),
+        ],
+    };
+    let r = rig::Rig::from_json(&rj).unwrap();
+    let prof = rig::auto_map(&r);
+    let s = Solver::new(r, &prof).unwrap();
+    let c = build(&s, "clip t fps 30 len 1.0s base tpose\ncontact chain:shoulder.L 0s..1s rest\nat 0.5s { root up -0.13 fwd 0.05; chain:spine bend 16 }\nat 1.0s { root up 0 fwd 0; chain:spine bend 0 }");
+    let fu = s.rig.find("front_upper_l").unwrap();
+    let fl = s.rig.find("front_lower_l").unwrap();
+    let fp = s.rig.find("front_paw_l").unwrap();
+    for (f, fr) in c.frames.iter().enumerate() {
+        let mid_y = 0.5 * (fr.heads[fu].y + fr.heads[fp].y);
+        assert!(fr.heads[fl].y < mid_y, "frame {f}: front elbow inverted forward ({:.4} >= {:.4})", fr.heads[fl].y, mid_y);
+    }
+}
