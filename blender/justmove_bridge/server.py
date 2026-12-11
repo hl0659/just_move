@@ -58,7 +58,8 @@ def m_pose_readback(p):
 
 def m_mesh_measure(p):
     return measure.measure(_arm(p), frames=p.get("frames"), groups=p.get("groups"), pairs=p.get("pairs"),
-                           floor_z=p.get("floor_z", 0.0), contact_eps=p.get("contact_eps", 0.01))
+                           floor_z=p.get("floor_z", 0.0), contact_eps=p.get("contact_eps", 0.01),
+                           unit_m=p.get("unit_m"))
 
 
 def m_mesh_export(p):
@@ -149,7 +150,13 @@ class Server:
 
     def start(self):
         s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            # Windows: SO_REUSEADDR there lets a second Blender bind the same port too, and the
+            # core's requests then go to whichever one Windows picks. Exclusive use makes the
+            # second instance fail to start instead.
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        else:
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         s.bind(("127.0.0.1", self.port))
         s.listen(4)
         s.setblocking(False)

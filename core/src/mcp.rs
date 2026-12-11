@@ -41,13 +41,13 @@ pub fn serve() {
                 let tool = name.strip_prefix("jm_").unwrap_or(name);
                 if !api::TOOLS.iter().any(|t| t.0 == tool) { Err((-32602, format!("unknown tool '{name}'"))) }
                 else if tool == "render" {
-                    match api::render_bytes(&args) {
+                    match guarded(|| api::render_bytes(&args)) {
                         Ok((png, what)) => Ok(json!({"content": [{"type": "image", "data": b64(&png), "mimeType": "image/png"}, {"type": "text", "text": what}], "isError": false})),
                         Err(e) => Ok(json!({"content": [{"type": "text", "text": format!("ERR {e}")}], "isError": true})),
                     }
                 }
                 else {
-                    let (text, is_err) = match api::call(tool, &args) { Ok(t) => (t, false), Err(e) => (format!("ERR {e}"), true) };
+                    let (text, is_err) = match guarded(|| api::call(tool, &args)) { Ok(t) => (t, false), Err(e) => (format!("ERR {e}"), true) };
                     Ok(json!({"content": [{"type": "text", "text": text}], "isError": is_err}))
                 }
             }
@@ -58,6 +58,18 @@ pub fn serve() {
         let msg = match result { Ok(r) => json!({"jsonrpc": "2.0", "id": id, "result": r}), Err((c, m)) => json!({"jsonrpc": "2.0", "id": id, "error": {"code": c, "message": m}}) };
         let _ = writeln!(out, "{msg}");
         let _ = out.flush();
+    }
+}
+
+/// A bug that panics inside one tool call must not take the whole MCP server (and the model's
+/// session) down with it: report it as a tool error instead.
+fn guarded<T>(f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        Ok(r) => r,
+        Err(p) => {
+            let msg = p.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| p.downcast_ref::<String>().cloned()).unwrap_or_else(|| "unknown panic".into());
+            Err(format!("internal error in jm (please report): {msg}. Nothing was changed by this call if it failed during compile; 'undo' restores the previous script otherwise"))
+        }
     }
 }
 

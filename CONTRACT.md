@@ -1,4 +1,4 @@
-# Just Move contract (v1.2)
+# Just Move contract (v1.3)
 
 Owner: the Rust core thread. Siblings (Blender bridge, video-to-motion) build against this file as it
 stands on `main`. Any change is announced in the **Changelog** at the bottom, never made silently.
@@ -23,6 +23,12 @@ The LLM talks to **one** MCP server: `jm mcp` (stdio). `jm` reaches Blender thro
   scale applied** ("rig.describe space"), because imported rigs often carry a 0.01 scale or a 90
   degree object rotation. Everything the core sends back (`verify.heads`) is in that same space.
   `rot` is unaffected; the bridge divides `loc` by the object scale.
+- (v1.3) **Units.** Positions in `jm.rig/1`, `jm.clip/1` (`loc`, `verify.heads`) and `jm.mesh/1` are in
+  the host's own world units. `unit_m` says how many metres one unit is (1 for metres, 0.01 for
+  centimetres). The core converts to metres on load and back on export, so every figure the core
+  or the bridge reports with an `_m` suffix, and every `m` value in the language, is real metres.
+  If a rig states no `unit_m`, a skeleton whose joints span more than 20 units in height is taken as
+  centimetres and the profile says so.
 - Quaternions are `[w, x, y, z]`. Vectors are `[x, y, z]`. Matrices are row-major 3x3 `[[..],[..],[..]]`.
 - Time is frames at the clip's `fps`; frame 0 is the first frame. The bridge chooses the scene start frame.
 
@@ -109,7 +115,9 @@ script. The bridge never needs to know about this.
 }
 ```
 
-- `head`, `tail`: rest positions, metres, in rig.describe space (section 1).
+- `head`, `tail`: rest positions in rig.describe space (section 1), in the host's units.
+- (v1.3) `unit_m` (optional): metres per unit. The bridge sends it only when the Blender scene states
+  a unit scale other than 1; otherwise the core guesses (section 1).
 - (v1.1) **Tails are not trusted.** glTF and FBX imports carry meaningless tails. If most parent
   tails do not sit on a child's head, the core rebuilds every tail from child head positions and
   says so in the profile warnings. Bone direction and length always come from heads.
@@ -152,6 +160,7 @@ Dense: one sample per frame for every animated bone. The bridge writes keys; it 
   "frame_count": 73,
   "rig_name": "Armature",
   "rig_fingerprint": "b3f1...",
+  "unit_m": 1.0,
   "tracks": [
     {
       "bone": "mixamorig:Hips",
@@ -201,7 +210,7 @@ not to hide.
 | `rig.describe` | `{"armature": "Armature"}` (optional, default active) | a `jm.rig/1` object |
 | `clip.apply` | `{"clip": <jm.clip/1>, "armature": "...", "action": "name", "start_frame": 1, "replace": true}` | `{"action": "name", "frames": [1, 73], "verify_max_error_m": 0.0002}` |
 | `render.views` | `{"armature": "...", "frames": [1, 24], "views": ["front", "side", "top", "three_quarter"], "size": 512}` | `{"images": [{"frame": 1, "view": "front", "path": "/abs/x.png"}]}` |
-| `pose.readback` | `{"armature": "...", "frames": [1, 24], "bones": ["..."]}` | `{"heads": {"bone": [[x,y,z], ...]}}` (armature space, evaluated with constraints) |
+| `pose.readback` | `{"armature": "...", "frames": [1, 24], "bones": ["..."]}` | `{"heads": {"bone": [[x,y,z], ...]}}` (rig.describe space as of v1.1, i.e. world, evaluated with constraints) |
 
 (v1.1) Bridge extensions, defined by the bridge thread and documented in `blender/`: `mesh.measure`
 (real-mesh floor contact, slide and self-penetration), `snapshot.take` / `snapshot.list` /
@@ -341,3 +350,7 @@ that `jm render` needs no Blender.
   - Section 8: `bone:NAME`, `chain:NAME[i]`, chain effectors, `ref` / `layer`, `step`, `contact ... rest`.
   - Section 9: report also carries `joint_limit_count` and `airborne_frames`.
 - v1.2 (2026-12-11), additive: section 10, `jm.mesh/1`, bridge method `mesh.export`, core `render`.
+- v1.3 (2026-12-11), additive: `unit_m` on `jm.rig/1` and `jm.clip/1`; centimetre rigs are converted
+  so `_m` figures are metres (Hayden's troll and goblin are 225 units tall and reported "225 m").
+  `clip.apply`'s `verify_max_error_m` and `mesh.measure` are in metres too; `mesh.measure` takes an
+  optional `unit_m`. Section 6 text fixed: `pose.readback` has returned world space since v1.1.
