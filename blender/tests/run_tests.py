@@ -53,7 +53,12 @@ def test_rig(key):
     summary.update(family=rig["x_bridge"]["family"], bones=len(rig["bones"]), height_m=round(height, 3))
 
     before = action_state(arm)
-    clip = synth.make_clip(rig, frames=24, name=f"synth_{key}")
+    kw = {}
+    if key == "rigify":
+        # ask only for what a Rigify rig can do: its second neck segment has no
+        # control, and finger joints only bend (see SHORTCUTS.md B-rows)
+        kw = dict(exclude=("DEF-spine.005",), bend_only=("f_", "thumb"))
+    clip = synth.make_clip(rig, frames=24, name=f"synth_{key}", **kw)
     res = call("clip.apply", clip=clip, armature=arm, start_frame=1)
     print("  apply:", json.dumps({k: res[k] for k in res if k not in ("notes", "props_set")})[:900], flush=True)
     for n in res.get("notes", []):

@@ -53,10 +53,19 @@ def described_bones(arm):
 
 
 def described_parent(arm, bone, names):
+    """Nearest ancestor the core can see. On Rigify the deform bones of a limb
+    hang off ORG/MCH helpers, so an ORG ancestor stands in for its DEF twin;
+    otherwise arms and legs would look detached from the spine."""
     p = bone.parent
-    while p is not None and p.name not in names:
+    while p is not None:
+        if p.name in names:
+            return p
+        if p.name.startswith("ORG-"):
+            twin = "DEF-" + p.name[4:]
+            if twin in names and twin != bone.name:
+                return arm.data.bones[twin]
         p = p.parent
-    return p
+    return None
 
 
 def frame_matrix(arm):

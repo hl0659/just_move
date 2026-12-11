@@ -42,17 +42,26 @@ def rigify_controls(arm, bones):
         if side not in ("L", "R"):
             stem, side = base, ""
         suffix = ("." + side) if side else ""
-        if base.startswith("spine"):
+        is_spine = base.startswith("spine")
+        if is_spine:
+            measure = b
             cands = [base.replace("spine", "spine_fk", 1)]
             if spine and b == spine[-1]:
                 cands.insert(0, "head")
-            cands += ["neck" if (len(spine) >= 3 and b == spine[-3]) else "", "tweak_" + base]
+            cands += ["neck" if (len(spine) >= 3 and b == spine[-3]) else ""]
         else:
             cands = [stem + "_fk" + suffix, base, stem + "_master" + suffix]
         ctrl = next((c for c in cands if c and c in pb), None)
         if ctrl is None:
+            # deform bone with no control of its own (e.g. the second neck segment,
+            # twist segments): it follows the rig; measured and reported, not driven
+            table[b] = {"control": None, "measure": measure}
             continue
         e = {"control": ctrl, "measure": measure}
+        if is_spine and "_fk" in ctrl:
+            # Rigify's spine controls overlap (each moves several bones), so these
+            # are solved together as one block
+            e["block"] = "spine"
         if base == "spine" and "torso" in pb:
             e["pos_control"] = "torso"
         table[b] = e
@@ -230,6 +239,131 @@ def _key_value(pb, store):
     return "rotation_euler", tuple(e)
 
 
+def _rotvec(q):
+    """rotation vector (axis * angle, radians) of a quaternion, shortest way"""
+    if q.w < 0:
+        q = -q
+    ang = 2 * math.acos(max(-1.0, min(1.0, q.w)))
+    v = Vector((q.x, q.y, q.z))
+    if v.length < 1e-12:
+        return Vector((0, 0, 0))
+    return v.normalized() * ang
+
+
+def _solve_block(arm, view_layer, bones, table, pose, pos_bones, cache):
+    """Solve a group of bones whose controls overlap. Black box: probe how each
+    control degree of freedom moves the measured bones (finite differences),
+    then damped least squares. The probe is reused across frames and redone
+    only when progress stalls."""
+    import numpy as np
+    pbs = arm.pose.bones
+    dofs = []      # (control name, kind 'r'|'t', axis)
+    seen = set()
+    for b in bones:
+        e = table[b]
+        if e["control"] not in seen:
+            seen.add(e["control"])
+            dofs += [(e["control"], 'r', k) for k in range(3)]
+        if b in pos_bones:
+            pc = e.get("pos_control", e["control"])
+            if (pc, 't') not in seen:
+                seen.add((pc, 't'))
+                dofs += [(pc, 't', k) for k in range(3)]
+    key = tuple(bones)
+    updates = 0
+
+    def errors():
+        out = []
+        for b in bones:
+            meas = pbs[table[b]["measure"]]
+            out += list(_rotvec(pose[b].to_quaternion() @ meas.matrix.to_quaternion().inverted()))
+            if b in pos_bones:
+                out += list((pose[b].translation - meas.matrix.translation) * 10.0)  # weight: 0.1 m ~ 1 rad
+        return np.array(out)
+
+    def state():
+        out = []
+        for b in bones:
+            meas = pbs[table[b]["measure"]]
+            out.append((meas.matrix.to_quaternion(), meas.matrix.translation.copy()))
+        return out
+
+    def nudge(dof, amount):
+        # increments live in the control's own basis, so they do not depend on
+        # the evaluated state of parent controls
+        c, kind, k = dof
+        pb = pbs[c]
+        l, q, sc = pb.matrix_basis.decompose()
+        ax = Vector((0, 0, 0)); ax[k] = 1.0
+        if kind == 'r':
+            q = q @ Quaternion(ax, amount)
+        else:
+            l = l + ax * amount
+        pb.matrix_basis = Matrix.LocRotScale(l, q, sc)
+
+    def probe():
+        nonlocal updates
+        view_layer.update(); updates += 1
+        base = state()
+        ctrl_names = {d[0] for d in dofs}
+        saved = {c: pbs[c].matrix_basis.copy() for c in ctrl_names}
+        cols = []
+        for d in dofs:
+            eps = 0.05 if d[1] == 'r' else 0.02
+            nudge(d, eps)
+            view_layer.update(); updates += 1
+            col = []
+            for bi, b in enumerate(bones):
+                meas = pbs[table[b]["measure"]]
+                col += list(_rotvec(meas.matrix.to_quaternion() @ base[bi][0].inverted()) / eps)
+                if b in pos_bones:
+                    col += list((meas.matrix.translation - base[bi][1]) * 10.0 / eps)
+            cols.append(col)
+            pbs[d[0]].matrix_basis = saved[d[0]]
+        view_layer.update(); updates += 1
+        return np.array(cols).T
+
+    J = cache.get(key)
+    if J is None:
+        J = cache[key] = probe()
+    view_layer.update(); updates += 1
+    e = errors()
+    last = float(np.abs(e).max())
+    reprobed = False
+    it = 0
+    while last > ROT_TOL * 2 and it < 12:
+        it += 1
+        lam = 1e-6
+        dx = np.linalg.solve(J.T @ J + lam * np.eye(J.shape[1]), J.T @ e)
+        by_ctrl = {}
+        for d, v in zip(dofs, dx):
+            by_ctrl.setdefault(d[0], []).append((d, float(v)))
+        for c, items in by_ctrl.items():
+            pb = pbs[c]
+            l, q, sc = pb.matrix_basis.decompose()
+            w = Vector((0, 0, 0)); tr = Vector((0, 0, 0))
+            for (cn, kind, k), v in items:
+                if kind == 'r':
+                    w[k] = v
+                else:
+                    tr[k] = v
+            if w.length > 1e-12:
+                q = q @ Quaternion(w.normalized(), w.length)
+            pb.matrix_basis = Matrix.LocRotScale(l + tr, q, sc)
+        view_layer.update(); updates += 1
+        e = errors()
+        now = float(np.abs(e).max())
+        if now > last * 0.7 and not reprobed:
+            J = cache[key] = probe()
+            reprobed = True
+            e = errors()
+            now = float(np.abs(e).max())
+        elif now > last * 0.98:
+            break
+        last = now
+    return it, updates
+
+
 def _apply_controls(arm, tracks, n, f0, scale, table, props, notes, act_name, replace):
     view_layer = bpy.context.view_layer
     desc = rigmod.described_bones(arm)
@@ -246,17 +380,43 @@ def _apply_controls(arm, tracks, n, f0, scale, table, props, notes, act_name, re
         while x is not None and x not in needed:
             needed.add(x)
             x = parents.get(x)
-    order = [b.name for b in arm.data.bones if b.name in needed]  # data.bones is parent-first
+    order, placed = [], set()
+
+    def _place(x):
+        if x in placed:
+            return
+        if parents[x] is not None:
+            _place(parents[x])
+        placed.add(x)
+        order.append(x)
+    for b in arm.data.bones:
+        if b.name in needed:
+            _place(b.name)
     depth = {}
     for b in order:
         p = parents[b]
         while p is not None and p not in tmap:
             p = parents[p]
         depth[b] = 0 if p is None else depth[p] + 1
+    blocks = {}
+    for t in tracks:
+        blk = table[t["bone"]].get("block")
+        if blk:
+            blocks.setdefault(blk, []).append(t["bone"])
+    in_block = {b for bs in blocks.values() for b in bs}
     levels = {}
     for t in tracks:
-        levels.setdefault(depth[t["bone"]], []).append(t["bone"])
-    levels = [levels[k] for k in sorted(levels)]
+        b = t["bone"]
+        if b in in_block or table[b]["control"] is None:
+            continue
+        levels.setdefault(depth[b], []).append(b)
+    plan = []
+    for k in sorted(set(levels) | {min(depth[b] for b in bs) for bs in blocks.values()}):
+        for bs in blocks.values():
+            if min(depth[b] for b in bs) == k:
+                plan.append(("block", bs))
+        if k in levels:
+            plan.append(("level", levels[k]))
 
     muted = []
     for m in rigmod.bound_meshes(arm):
@@ -281,6 +441,8 @@ def _apply_controls(arm, tracks, n, f0, scale, table, props, notes, act_name, re
     loc_controls = set()
     for t in tracks:
         e = table[t["bone"]]
+        if e["control"] is None:
+            continue
         if e["control"] not in controls:
             controls.append(e["control"])
         if t["bone"] in pos_bones:
@@ -295,10 +457,16 @@ def _apply_controls(arm, tracks, n, f0, scale, table, props, notes, act_name, re
     err_pos = {b: 0.0 for b in pos_bones}
     iters_used = 0
     updates = 0
+    jac_cache = {}
 
     for i in range(n):
         pose = _fk_targets(arm, tracks, i, scale, order, parents, tmap)
-        for lvl in levels:
+        for kind, lvl in plan:
+            if kind == "block":
+                used, upd = _solve_block(arm, view_layer, lvl, table, pose, pos_bones, jac_cache)
+                iters_used = max(iters_used, used)
+                updates += upd
+                continue
             for it in range(MAX_ITERS):
                 view_layer.update()
                 updates += 1
@@ -370,7 +538,7 @@ def _apply_controls(arm, tracks, n, f0, scale, table, props, notes, act_name, re
         mod.show_viewport = True
     follow = {}
     for b in tmap:
-        e = {"control": table[b]["control"], "rot_err_deg_max": round(err_rot[b], 3)}
+        e = {"control": table[b]["control"] or "(none, passive)", "rot_err_deg_max": round(err_rot[b], 3)}
         if b in err_pos:
             e["pos_err_m_max"] = round(err_pos[b], 5)
         if err_rot[b] > 1.0 or err_pos.get(b, 0) > 0.002:
@@ -423,6 +591,9 @@ def apply_clip(arm, clip, action=None, start_frame=None, replace=True, controls=
         warnings.append(f"{len(unresolved)} constrained bones have no known control and were keyed "
                         f"directly; constraints may override the keys: {unresolved[:6]}")
     via_controls = any(e["control"] != b or e["measure"] != b for b, e in table.items())
+    passive = [b for b, e in table.items() if e["control"] is None]
+    if passive:
+        notes.append(f"{len(passive)} tracked bones have no control on this rig and follow it passively: {passive[:6]}")
 
     snap = snapshot.take(arm, label=f"before {act_name}") if take_snapshot else None
     extra = {}

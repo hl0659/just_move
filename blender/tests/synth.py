@@ -5,7 +5,7 @@ cross-check of the bridge against the written contract."""
 import math
 import numpy as np
 
-SKIP = ("lip", "brow", "lid", "nose", "ear", "cheek", "chin", "jaw", "tongue", "teeth", "forehead",
+SKIP = ("lip", "brow", "lid", "nose", "ear.", "DEF-ear", "cheek", "chin", "jaw", "tongue", "teeth", "forehead",
         "temple", "eye", "breast", "hair", "bag", "wire", "pole", "robo", "heel", "pelvis", "palm")
 
 
@@ -45,7 +45,7 @@ def order(rig):
     return out, by
 
 
-def make_clip(rig, frames=24, amp_deg=28.0, name="synth", max_tracks=40, twist=True):
+def make_clip(rig, frames=24, amp_deg=28.0, name="synth", max_tracks=40, twist=True, exclude=(), bend_only=()):
     names, by = order(rig)
     kids = {n: 0 for n in names}
     for n in names:
@@ -57,7 +57,7 @@ def make_clip(rig, frames=24, amp_deg=28.0, name="synth", max_tracks=40, twist=T
     cands = [n for n in names if by[n].get("deform", True) and length(by[n]) > 0.03
              and not any(k in n.lower() for k in SKIP)
              and not n.rsplit(".", 1)[-1].isdigit() or n.startswith("DEF-spine")]
-    cands = [n for n in cands if by[n].get("deform", True)][:max_tracks]
+    cands = [n for n in cands if by[n].get("deform", True) and n not in exclude][:max_tracks]
     root = max(cands, key=lambda n: kids[n])
     tracks = []
     for k, n in enumerate(cands):
@@ -68,6 +68,8 @@ def make_clip(rig, frames=24, amp_deg=28.0, name="synth", max_tracks=40, twist=T
             ax = [(1, 0, 0), (0, 0, 1), (0.6, 0, 0.8)][k % 3]
             if twist and k % 4 == 0:
                 ax = (0.5, 0.5, 0.7071)
+            if any(k in n for k in bend_only):
+                ax = (1, 0, 0)
             q = axis_quat(ax, a)
             rot.append([round(x, 7) for x in q])
         t = {"bone": n, "rot": rot}

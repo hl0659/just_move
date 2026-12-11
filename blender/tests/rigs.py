@@ -31,7 +31,7 @@ def _proxy_body(arm):
         if not b.use_deform or b.length < 0.02:
             continue
         n = b.name
-        if any(k in n for k in ("lip", "brow", "lid", "nose", "ear", "cheek", "chin", "jaw", "tongue",
+        if any(k in n for k in ("lip", "brow", "lid", "nose", "ear.", "DEF-ear", "cheek", "chin", "jaw", "tongue",
                                 "teeth", "forehead", "temple", "eye", "breast")):
             continue
         r = max(0.008, min(0.05, b.length * 0.2))
