@@ -20,11 +20,18 @@ pub fn serve() {
                 "protocolVersion": req["params"]["protocolVersion"].as_str().unwrap_or("2024-11-05"),
                 "capabilities": {"tools": {}},
                 "serverInfo": {"name": "just-move", "version": env!("CARGO_PKG_VERSION")},
-                "instructions": "Animate rigs from text. Call 'help' first, then host_rig (or new), then build the motion one op at a time and read each report."
+                "instructions": "Animate rigs from text. Call 'jm_help' first, then 'jm_host_rig' (or 'jm_new'), then build the motion one 'jm_op' at a time and read each report."
             })),
             "ping" => Ok(json!({})),
             "tools/list" => Ok(json!({"tools": api::TOOLS.iter().map(|(name, desc, params)| {
-                let props: serde_json::Map<String, Value> = params.iter().map(|(p, d, _)| (p.to_string(), json!({"type": "string", "description": d}))).collect();
+                let props: serde_json::Map<String, Value> = params.iter().map(|(p, d, _)| {
+                    let ty = match *p {
+                        "n" | "size" | "max_triangles" | "start_frame" => "integer",
+                        "json" | "mannequin" => "boolean",
+                        _ => "string",
+                    };
+                    (p.to_string(), json!({"type": ty, "description": d}))
+                }).collect();
                 let req: Vec<&str> = params.iter().filter(|p| p.2).map(|p| p.0).collect();
                 json!({"name": format!("jm_{name}"), "description": desc, "inputSchema": {"type": "object", "properties": props, "required": req}})
             }).collect::<Vec<_>>()})),

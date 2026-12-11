@@ -158,7 +158,8 @@ pub fn call(tool: &str, a: &Value) -> Result<String, String> {
             Ok(format!("wrote {out}: {what}"))
         }
         "host_mesh" => {
-            let mut p = json!({"max_triangles": a["max_triangles"].as_u64().unwrap_or(30000)});
+            let max_tris = a["max_triangles"].as_u64().or(a["max_triangles"].as_str().and_then(|x| x.parse().ok())).unwrap_or(30000);
+            let mut p = json!({"max_triangles": max_tris});
             if let Some(arm) = a["armature"].as_str() { p["armature"] = json!(arm); }
             let mut r = bridge("mesh.export", p)?;
             if let Some(path) = r["path"].as_str() { r = serde_json::from_str(&rd(Path::new(path))?).map_err(|e| format!("mesh file is not valid JSON: {e}"))?; }
