@@ -176,7 +176,10 @@ pub struct Profile {
 
 // ---------- name analysis ----------
 
-const JUNK: [&str; 12] = ["twist", "roll", "ik", "pole", "ctrl", "end", "nub", "target", "helper", "mch", "tweak", "top"];
+const JUNK: [&str; 19] = [
+    "twist", "roll", "ik", "pole", "ctrl", "end", "nub", "target", "helper", "mch", "tweak", "top",
+    "corrective", "bulge", "half", "slide", "dip", "pip", "mcp",
+];
 const PREFIX: [&str; 9] = ["mixamorig", "def", "org", "bip01", "bip001", "valvebiped", "bip", "rig", "bone"];
 
 pub struct NameInfo { pub joined: String, pub side: Side, pub junk: bool, pub tokens: Vec<String> }
@@ -320,7 +323,25 @@ impl<'a> Mapper<'a> {
 }
 
 pub fn auto_map(rig: &Rig) -> Profile {
-    let info: Vec<NameInfo> = rig.bones.iter().map(|b| analyse_name(&b.name)).collect();
+    let mut info: Vec<NameInfo> = rig.bones.iter().map(|b| analyse_name(&b.name)).collect();
+    // Propagate corrective/half subtrees (e.g. UE5/MetaHuman *_correctiveRoot_*, *_half_*) and
+    // leaf muscle helpers under twist bones (e.g. upperarm_bicep_l) so they never pollute chains
+    // or break finger traversal.
+    let mut sub_junk = vec![false; rig.bones.len()];
+    for i in 0..rig.bones.len() {
+        let is_sub_root = info[i].tokens.iter().any(|t| t == "corrective" || t == "half");
+        let parent_sub = rig.bones[i].parent.map_or(false, |p| sub_junk[p]);
+        if is_sub_root || parent_sub {
+            sub_junk[i] = true;
+            info[i].junk = true;
+        } else if rig.bones[i].children.is_empty() {
+            if let Some(p) = rig.bones[i].parent {
+                if info[p].tokens.iter().any(|t| t == "twist") {
+                    info[i].junk = true;
+                }
+            }
+        }
+    }
     let mut m = Mapper { rig, info, used: vec![false; rig.bones.len()], map: BTreeMap::new(), warnings: vec![] };
     let all: Vec<usize> = (0..rig.bones.len()).collect();
     const MIN: f64 = 0.3;
@@ -444,13 +465,31 @@ pub fn auto_map(rig: &Rig) -> Profile {
     finish(rig, m, vec![])
 }
 
-fn chain_from(rig: &Rig, start: usize, junk: &dyn Fn(usize) -> bool) -> Vec<usize> {
+fn is_finger_helper(ni: &NameInfo) -> bool {
+    ni.junk || ni.tokens.iter().any(|t| matches!(t.as_str(), "side" | "inn" | "in" | "out" | "inner" | "outer" | "palm"))
+}
+
+fn finger_chain_from(rig: &Rig, info: &[NameInfo], start: usize) -> Vec<usize> {
     let mut v = vec![start];
     let mut cur = start;
     loop {
-        let kids: Vec<usize> = rig.bones[cur].children.iter().copied().filter(|&c| !junk(c)).collect();
-        if kids.len() != 1 { break; }
-        cur = kids[0]; v.push(cur);
+        let kids: Vec<usize> = rig.bones[cur].children.iter().copied().filter(|&c| !info[c].junk).collect();
+        let next = match kids.len() {
+            0 => None,
+            1 => Some(kids[0]),
+            _ => {
+                let main: Vec<usize> = kids.iter().copied().filter(|&c| !is_finger_helper(&info[c])).collect();
+                if main.len() == 1 {
+                    Some(main[0])
+                } else {
+                    let with_kids: Vec<usize> = kids.into_iter().filter(|&c| !rig.bones[c].children.is_empty()).collect();
+                    if with_kids.len() == 1 { Some(with_kids[0]) } else { None }
+                }
+            }
+        };
+        let Some(n) = next else { break };
+        cur = n;
+        v.push(cur);
     }
     v
 }
@@ -462,10 +501,14 @@ fn map_fingers(m: &mut Mapper, hand: usize, side: Side, sfx: &str) {
     let mut roots: Vec<Vec<usize>> = vec![];
     for &c in &rig.bones[hand].children {
         if m.info[c].junk && !m.info[c].joined.contains("thumb") { continue; }
-        let ch = chain_from(rig, c, &|_| false);
+        let ch = finger_chain_from(rig, &m.info, c);
         if ch.len() >= 2 { roots.push(ch); }
         else if rig.bones[c].children.len() > 1 { // palm bone fanning out
-            for &cc in &rig.bones[c].children { let ch = chain_from(rig, cc, &|_| false); if ch.len() >= 2 { roots.push(ch); } }
+            for &cc in &rig.bones[c].children {
+                if m.info[cc].junk { continue; }
+                let ch = finger_chain_from(rig, &m.info, cc);
+                if ch.len() >= 2 { roots.push(ch); }
+            }
         }
     }
     if roots.is_empty() { return; }
@@ -500,6 +543,15 @@ fn map_fingers(m: &mut Mapper, hand: usize, side: Side, sfx: &str) {
             let meta = { let j = &m.info[ch[0]].joined; j.contains("meta") || j.contains("palm") };
             let ch: Vec<usize> = if ch.len() >= 4 && meta { ch[1..4].to_vec() } else { ch.into_iter().take(3).collect() };
             for (b, n) in ch.iter().zip(canon::PHAL) { m.assign(&format!("{}_{n}{sfx}", canon::FINGERS[i - 1]), *b, score, format!("finger chain by {how}")); }
+        }
+    }
+    // Mark leaf helper bones hanging off mapped finger joints (e.g. *_side_out_l, *_palmMid_l)
+    // as junk so they don't appear as stray 1-bone chains.
+    for b in rig.descendants(hand) {
+        if !m.used[b] && rig.bones[b].children.is_empty() && is_finger_helper(&m.info[b]) {
+            if let Some(p) = rig.bones[b].parent {
+                if m.used[p] { m.info[b].junk = true; }
+            }
         }
     }
 }

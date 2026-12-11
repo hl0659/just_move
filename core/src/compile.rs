@@ -18,6 +18,7 @@ pub struct Driven {
     pub parent: Option<usize>,
     pub n: DQuat,
     pub axes: Vec<(&'static str, DVec3)>,
+    #[allow(dead_code)]
     pub chain_pos: Option<(usize, usize)>, // (index in chain, chain length)
 }
 
