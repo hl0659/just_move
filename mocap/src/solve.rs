@@ -272,3 +272,90 @@ pub fn smooth_vec3(v: &mut [DVec3], fps: f64, cutoff_hz: [f64; 3]) {
         }
     }
 }
+
+/// Remove short rotation glitches: runs of up to `max_run` frames where a
+/// bone snaps far away from both the frame before and the frame after the
+/// run, while those two agree with each other. Typical causes are a
+/// left/right or front/back flip in the estimator for a frame or two, or a
+/// twist reference passing through a degenerate configuration. The run is
+/// replaced by interpolation. A change that persists is a real move and is
+/// left alone. Returns the number of bone-frames repaired.
+pub fn despike(global: &mut [[DQuat; BONE_COUNT]], max_run: usize, min_jump_deg: f64) -> usize {
+    let n = global.len();
+    let mut repaired = 0;
+    for b in 0..BONE_COUNT {
+        for run in 1..=max_run {
+            let mut f = 1;
+            while f + run < n {
+                let (before, after) = (global[f - 1][b], global[f + run][b]);
+                let span = before.angle_between(after).to_degrees();
+                let smallest_jump = (0..run)
+                    .map(|i| {
+                        let expect = before.slerp(after, (i + 1) as f64 / (run + 1) as f64);
+                        global[f + i][b].angle_between(expect).to_degrees()
+                    })
+                    .fold(f64::INFINITY, f64::min);
+                if smallest_jump > min_jump_deg.max(2.0 * span) {
+                    for i in 0..run {
+                        global[f + i][b] = before.slerp(after, (i + 1) as f64 / (run + 1) as f64);
+                    }
+                    repaired += run;
+                    f += run;
+                }
+                f += 1;
+            }
+        }
+    }
+    repaired
+}
+
+/// Zero-phase low-pass on rotations (component-wise on sign-continuous
+/// quaternions, then renormalised).
+pub fn smooth_rotations(global: &mut [[DQuat; BONE_COUNT]], fps: f64, cutoff_hz: f64) {
+    let n = global.len();
+    let mut buf = vec![0.0; n];
+    for b in 0..BONE_COUNT {
+        for f in 1..n {
+            if global[f][b].dot(global[f - 1][b]) < 0.0 {
+                global[f][b] = -global[f][b];
+            }
+        }
+        let mut comps = vec![[0.0; 4]; n];
+        for c in 0..4 {
+            for f in 0..n {
+                buf[f] = global[f][b].to_array()[c];
+            }
+            crate::filter::lowpass_zero_phase(&mut buf, fps, cutoff_hz);
+            for f in 0..n {
+                comps[f][c] = buf[f];
+            }
+        }
+        for f in 0..n {
+            global[f][b] = DQuat::from_array(comps[f]).normalize();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn despike_removes_glitches_and_keeps_real_moves() {
+        let n = 60;
+        let truth = |f: usize| DQuat::from_rotation_y(0.02 * f as f64) * DQuat::from_rotation_x(if f >= 40 { 1.2 } else { 0.0 });
+        let mut track: Vec<[DQuat; BONE_COUNT]> = (0..n).map(|f| [truth(f); BONE_COUNT]).collect();
+        // A two-frame 100 degree glitch on one bone; frame 40 is a real, lasting 69 degree snap on all.
+        for f in [10, 11] {
+            track[f][3] = truth(f) * DQuat::from_rotation_z(100f64.to_radians());
+        }
+        let repaired = despike(&mut track, 3, 25.0);
+        assert_eq!(repaired, 2);
+        for f in 0..n {
+            for b in 0..BONE_COUNT {
+                let err = track[f][b].angle_between(truth(f)).to_degrees();
+                assert!(err < 1.0, "frame {f} bone {b}: {err} deg");
+            }
+        }
+    }
+}

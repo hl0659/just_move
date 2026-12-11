@@ -77,6 +77,10 @@ pub struct InputStats {
     pub trailing_frames_dropped: usize,
     /// Longest stretch with no detection that had to be bridged by interpolation.
     pub longest_gap_s: f64,
+    /// Frames where the estimator's front/back confusion was undone, for the
+    /// upper body (arms, shoulders, face) and the lower body (hips, legs).
+    pub flipped_frames_upper: usize,
+    pub flipped_frames_lower: usize,
 }
 
 /// MediaPipe camera-aligned (x right, y down, z away) -> internal (x, up, toward camera).
@@ -146,6 +150,8 @@ impl Track {
             leading_frames_dropped: first_idx,
             trailing_frames_dropped: doc.frames.len() - 1 - last_idx,
             longest_gap_s: 0.0,
+            flipped_frames_upper: 0,
+            flipped_frames_lower: 0,
         };
         let nominal = 1.0 / doc.fps.max(1e-6);
         for p in times.windows(2) {
@@ -203,5 +209,93 @@ impl Track {
                 }
             }
         }
+    }
+}
+
+/// Left/right landmark pairs of the upper and lower body.
+const UPPER_PAIRS: [(usize, usize); 11] =
+    [(1, 4), (2, 5), (3, 6), (L_EAR, R_EAR), (9, 10), (L_SHOULDER, R_SHOULDER), (L_ELBOW, R_ELBOW), (L_WRIST, R_WRIST), (L_PINKY, R_PINKY), (L_INDEX, R_INDEX), (21, 22)];
+const LOWER_PAIRS: [(usize, usize); 5] = [(L_HIP, R_HIP), (L_KNEE, R_KNEE), (L_ANKLE, R_ANKLE), (L_HEEL, R_HEEL), (L_TOE, R_TOE)];
+
+impl Track {
+    /// Undo the estimator's front/back confusion.
+    ///
+    /// A single camera cannot always tell a person seen from the front from
+    /// one seen from behind. When the estimator guesses wrong for a stretch
+    /// (typically while the performer turns around) it reports the mirror
+    /// solution: left and right labels swapped and depth inverted. In the
+    /// result that looks like the body snapping half a turn in one frame.
+    ///
+    /// For the upper and lower body separately, this picks per frame either
+    /// the reported pose or its mirror so that the whole sequence is as
+    /// continuous as possible (Viterbi over two states per frame), with a
+    /// small preference for what the estimator said. Because only continuity
+    /// is used, it corrects stretches that disagree with the majority of the
+    /// clip; if the estimator is wrong for most of the clip, the minority
+    /// (correct) part is what gets mirrored.
+    ///
+    /// Call before smoothing. Returns (upper frames flipped, lower frames flipped).
+    pub fn repair_flips(&mut self) -> (usize, usize) {
+        let upper_members: Vec<usize> = (0..=22).collect();
+        let lower_members: Vec<usize> = (23..LM).collect();
+        let up = self.repair_group(&UPPER_PAIRS, &upper_members, (L_SHOULDER, R_SHOULDER));
+        let low = self.repair_group(&LOWER_PAIRS, &lower_members, (L_HIP, R_HIP));
+        self.stats.flipped_frames_upper = up;
+        self.stats.flipped_frames_lower = low;
+        (up, low)
+    }
+
+    /// Mirror solution of one frame for a group: swap labels, invert depth about the group's anchor.
+    fn mirrored(world: &[DVec3; LM], pairs: &[(usize, usize)], members: &[usize], anchor: (usize, usize)) -> [DVec3; LM] {
+        let mut out = *world;
+        for &(a, b) in pairs {
+            out.swap(a, b);
+        }
+        let zref = 0.5 * (world[anchor.0].z + world[anchor.1].z);
+        for &m in members {
+            out[m].z = 2.0 * zref - out[m].z;
+        }
+        out
+    }
+
+    fn repair_group(&mut self, pairs: &[(usize, usize)], members: &[usize], anchor: (usize, usize)) -> usize {
+        let n = self.len();
+        if n < 2 {
+            return 0;
+        }
+        let alt: Vec<[DVec3; LM]> = self.world.iter().map(|w| Self::mirrored(w, pairs, members, anchor)).collect();
+        let pose = |f: usize, state: usize| if state == 0 { &self.world[f] } else { &alt[f] };
+        let step = |f: usize, s0: usize, s1: usize| -> f64 {
+            let (a, b) = (pose(f - 1, s0), pose(f, s1));
+            members.iter().map(|&m| (a[m] - b[m]).length_squared()).sum()
+        };
+        // Cost of choosing the mirror at a frame: as if every landmark moved 3 cm.
+        let prior = members.len() as f64 * 0.03f64.powi(2);
+        let mut cost = [0.0, prior];
+        let mut back: Vec<[usize; 2]> = vec![[0, 0]; n];
+        for f in 1..n {
+            let mut next = [0.0; 2];
+            for s1 in 0..2 {
+                let via0 = cost[0] + step(f, 0, s1);
+                let via1 = cost[1] + step(f, 1, s1);
+                back[f][s1] = if via1 < via0 { 1 } else { 0 };
+                next[s1] = via0.min(via1) + if s1 == 1 { prior } else { 0.0 };
+            }
+            cost = next;
+        }
+        let mut state = if cost[1] < cost[0] { 1 } else { 0 };
+        let mut flipped = 0;
+        for f in (0..n).rev() {
+            if state == 1 {
+                flipped += 1;
+                self.world[f] = alt[f];
+                for &(a, b) in pairs {
+                    self.image[f].swap(a, b);
+                    self.vis[f].swap(a, b);
+                }
+            }
+            state = back[f][state];
+        }
+        flipped
     }
 }

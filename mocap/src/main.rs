@@ -69,6 +69,12 @@ struct SolveArgs {
     /// Keep the performer's facing relative to the camera instead of turning them to face forward at frame 0.
     #[arg(long)]
     keep_camera_facing: bool,
+    /// Do not undo the estimator's front/back (left/right swap) confusions.
+    #[arg(long)]
+    no_flip_repair: bool,
+    /// Do not repair short rotation glitches.
+    #[arg(long)]
+    no_despike: bool,
     /// Do not estimate and remove ground tilt (camera pitch/roll).
     #[arg(long)]
     no_level: bool,
@@ -81,9 +87,12 @@ struct SolveArgs {
     /// Emit only fields defined by CONTRACT.md v1 (drops `contacts` and `keys`).
     #[arg(long)]
     strict: bool,
-    /// Key reduction tolerance, degrees.
-    #[arg(long, default_value_t = 8.0)]
+    /// Key reduction: largest joint position error allowed, as a fraction of hips height.
+    #[arg(long, default_value_t = 0.05)]
     key_tol: f64,
+    /// Key reduction: largest per-bone rotation error allowed, degrees.
+    #[arg(long, default_value_t = 20.0)]
+    key_rot_tol: f64,
     #[arg(long, default_value_t = 40)]
     max_keys: usize,
     /// Print the report as JSON instead of text.
@@ -133,13 +142,14 @@ fn real_main() -> Result<(), String> {
 fn run_solve(landmarks: &Path, a: &SolveArgs) -> Result<(), String> {
     let text = std::fs::read_to_string(landmarks).map_err(|e| format!("{}: {e}", landmarks.display()))?;
     let doc: LandmarkDoc = serde_json::from_str(&text).map_err(|e| format!("{}: {e}", landmarks.display()))?;
-    let mut o = Options { fps: a.fps, cutoff_hz: a.cutoff, fov_deg: a.fov, foot_lock: !a.no_foot_lock, face_forward: !a.keep_camera_facing, level_ground: !a.no_level, ..Options::default() };
+    let mut o = Options { fps: a.fps, cutoff_hz: a.cutoff, fov_deg: a.fov, foot_lock: !a.no_foot_lock, face_forward: !a.keep_camera_facing, level_ground: !a.no_level, despike: !a.no_despike, repair_flips: !a.no_flip_repair, ..Options::default() };
     o.root_motion = match a.root {
         RootArg::Full => RootMotion::Full,
         RootArg::NoDepth => RootMotion::NoDepth,
         RootArg::None => RootMotion::None,
     };
-    o.key.rot_tol_deg = a.key_tol;
+    o.key.pos_tol_frac = a.key_tol;
+    o.key.rot_tol_deg = a.key_rot_tol;
     o.key.max_keys = a.max_keys.max(2);
     let s = jm_mocap::run(&doc, &o)?;
 
@@ -166,7 +176,7 @@ fn run_solve(landmarks: &Path, a: &SolveArgs) -> Result<(), String> {
         &export::RefOptions { name: &name, estimator: &doc.backend, notes: &notes, rotations: !a.no_rotations, extensions: !a.strict },
     );
     let keys_doc = export::keys_doc(&s.motion, &s.contacts, &s.keys, &name);
-    let report = export::report(&name, &s.motion, &s.track, &s.track.stats, &s.contacts, &s.ground, &s.cleanup, &s.keys, o.foot_lock, s.yaw_applied_deg);
+    let report = export::report(&name, &s.motion, &s.track, &s.track.stats, &s.contacts, &s.ground, &s.cleanup, &s.keys, o.foot_lock, s.yaw_applied_deg, s.despiked_bone_frames);
 
     if let Some(dir) = a.out.parent().filter(|d| !d.as_os_str().is_empty()) {
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;

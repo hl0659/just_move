@@ -33,6 +33,10 @@ pub struct Options {
     /// Assumed horizontal field of view of the camera, degrees.
     pub fov_deg: f64,
     pub root_motion: RootMotion,
+    /// Undo stretches where the estimator confused front and back (see `Track::repair_flips`).
+    pub repair_flips: bool,
+    /// Repair rotation glitches of up to three frames.
+    pub despike: bool,
     /// Turn the result so the performer starts out facing forward (the
     /// contract's -Y), whatever direction they faced relative to the camera.
     pub face_forward: bool,
@@ -53,6 +57,8 @@ impl Default for Options {
             depth_cutoff_hz: 1.5,
             fov_deg: 60.0,
             root_motion: RootMotion::Full,
+            repair_flips: true,
+            despike: true,
             face_forward: true,
             level_ground: true,
             foot_lock: true,
@@ -71,6 +77,8 @@ pub struct Solved {
     pub keys: KeyResult,
     /// Turn about the vertical applied to make the performer face forward, degrees.
     pub yaw_applied_deg: f64,
+    /// Bone-frames replaced by the glitch repair.
+    pub despiked_bone_frames: usize,
 }
 
 /// Direction the performer faces on the ground plane at a frame: the pelvis'
@@ -86,11 +94,16 @@ fn heading(hips: DQuat) -> Option<glam::DVec3> {
 
 pub fn run(doc: &LandmarkDoc, o: &Options) -> Result<Solved, String> {
     let mut track = Track::from_doc(doc, o.fps)?;
+    if o.repair_flips {
+        track.repair_flips();
+    }
     let mut root = solve::solve_root(&track, o.fov_deg, o.root_motion);
     track.smooth(o.cutoff_hz);
     solve::smooth_vec3(&mut root, o.fps, [o.root_cutoff_hz, o.root_cutoff_hz, o.depth_cutoff_hz]);
 
     let mut global = solve::solve_rotations(&track);
+    let despiked_bone_frames = if o.despike { solve::despike(&mut global, 3, 25.0) } else { 0 };
+    solve::smooth_rotations(&mut global, o.fps, o.cutoff_hz);
     let skeleton = solve::measure_skeleton(&track, &global);
 
     let mut yaw_applied_deg = 0.0;
@@ -117,5 +130,5 @@ pub fn run(doc: &LandmarkDoc, o: &Options) -> Result<Solved, String> {
     let contacts = motion.detect_contacts(&o.contact);
     let cleanup = if o.foot_lock { motion.lock_feet(&contacts, &o.contact) } else { CleanupStats::default() };
     let keys = keys::reduce(&motion, &contacts, &o.key);
-    Ok(Solved { track, motion, contacts, ground, cleanup, keys, yaw_applied_deg })
+    Ok(Solved { track, motion, contacts, ground, cleanup, keys, yaw_applied_deg, despiked_bone_frames })
 }

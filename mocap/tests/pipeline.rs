@@ -198,9 +198,17 @@ fn noisy_walk_gets_contacts_and_planted_feet() {
 
     // Keys rebuild the motion within tolerance and are a real reduction.
     let k = &locked.keys;
-    assert!(k.frames.len() < 60, "{} keys for 120 frames", k.frames.len());
-    assert!(k.hit_key_limit || k.max_rot_err_deg <= 8.0 + 1e-9);
+    assert!(k.frames.len() < 40, "{} keys for 120 frames", k.frames.len());
+    println!("{} keys for 120 frames, max err {:.1} deg {:.3} m", k.frames.len(), k.max_rot_err_deg, k.max_pos_err_m);
+    assert!(!k.hit_key_limit, "a 4 s walk should not need 40 keys");
+    assert!(k.max_rot_err_deg <= 20.0 + 1e-9 && k.max_pos_err_m <= 0.05 * locked.motion.skeleton.standing_hips_height() + 1e-9);
     assert!(k.frames.windows(2).all(|w| w[0] < w[1]) && k.frames[0] == 0 && *k.frames.last().unwrap() == 119);
+    // Ranked keys: same set as `frames`, and adding keys never makes the summary much worse.
+    let mut ranked = k.by_importance.clone();
+    ranked.sort_unstable();
+    assert_eq!(ranked, k.frames);
+    assert_eq!(k.levels.first().unwrap().0, 2);
+    assert!(k.levels.last().unwrap().1 < 0.5 * k.levels.first().unwrap().1);
 }
 
 #[test]
@@ -302,4 +310,38 @@ fn tilted_camera_is_levelled_from_footprints() {
         assert!(dy.abs() < 0.03, "frame {f}: hips height differs by {dy:.3} m");
     }
     assert!(pitched.contacts.len() >= 4);
+}
+
+#[test]
+fn front_back_confusion_is_mirrored_back() {
+    // Corrupt a stretch the way a pose estimator does when it mistakes front for back:
+    // swap left/right labels of the upper body and invert its depth.
+    let truth = planted_walk(90, 30.0);
+    let clean = landmarks_from_motion(&truth, 1280, 720, 60.0);
+    let mut bad = clean.clone();
+    let pairs = [(1, 4), (2, 5), (3, 6), (7, 8), (9, 10), (11, 12), (13, 14), (15, 16), (17, 18), (19, 20), (21, 22)];
+    for f in 30..42 {
+        let fr = &mut bad.frames[f];
+        let (w, im) = (fr.world.as_mut().unwrap(), fr.image.as_mut().unwrap());
+        let zref = 0.5 * (w[11][2] + w[12][2]);
+        for (a, b) in pairs {
+            w.swap(a, b);
+            im.swap(a, b);
+        }
+        for p in w.iter_mut().take(23) {
+            p[2] = 2.0 * zref - p[2];
+        }
+    }
+    let reference = Track::from_doc(&clean, 30.0).unwrap();
+    let mut track = Track::from_doc(&bad, 30.0).unwrap();
+    assert_eq!(track.repair_flips(), (12, 0));
+    for f in 0..90 {
+        for i in 0..33 {
+            assert!((track.world[f][i] - reference.world[f][i]).length() < 1e-9, "frame {f} landmark {i}");
+            assert!((track.image[f][i] - reference.image[f][i]).length() < 1e-9);
+        }
+    }
+    // A clean clip is left alone.
+    let mut untouched = Track::from_doc(&clean, 30.0).unwrap();
+    assert_eq!(untouched.repair_flips(), (0, 0));
 }

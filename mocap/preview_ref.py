@@ -30,14 +30,14 @@ def colour(a, b):
 
 
 def draw(points, f, axis, size, centre, span, contacts):
-    """axis 0: front view (looking along +Y, character's left on image right is flipped so it reads like a mirror-free front view);
+    """axis 0: front view (viewer stands in front of the character, so the character's left is on the image right);
     axis 1: side view (looking along -X, character faces left)."""
     img = np.full((size, size, 3), 255, np.uint8)
     scale = 0.9 * size / span
 
     def px(p):
-        h = -p[0] if axis == 0 else p[1]
-        return int(size / 2 + (h - (-centre[0] if axis == 0 else centre[1])) * scale), int(size * 0.95 - p[2] * scale)
+        h = p[0] if axis == 0 else p[1]
+        return int(size / 2 + (h - (centre[0] if axis == 0 else centre[1])) * scale), int(size * 0.95 - p[2] * scale)
 
     cv2.line(img, (0, int(size * 0.95)), (size, int(size * 0.95)), (170, 170, 170), 1)
     for a, b in EDGES:

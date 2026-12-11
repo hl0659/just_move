@@ -192,6 +192,7 @@ pub fn keys_doc(motion: &Motion, contacts: &[Contact], keys: &KeyResult, name: &
             .collect();
         out.push(json!({
             "frame": f,
+            "rank": keys.by_importance.iter().position(|&k| k == f),
             "time_s": r(f as f64 / motion.fps),
             "hips_pos": vec_to_jm(motion.root[f] - origin),
             "hips_height_frac": r(motion.root[f].y / hh),
@@ -206,10 +207,12 @@ pub fn keys_doc(motion: &Motion, contacts: &[Contact], keys: &KeyResult, name: &
         "fps": motion.fps,
         "frame_count": motion.len(),
         "space": "jm",
-        "interp": "linear (slerp); errors below are for this interpolation",
+        "interp": "smooth: cubic Hermite through the keys with finite-difference tangents (non-uniform Catmull-Rom), quaternion components then normalised; errors below are for this interpolation",
         "max_rot_err_deg": r(keys.max_rot_err_deg),
         "max_pos_err_m": r(keys.max_pos_err_m),
         "hit_key_limit": keys.hit_key_limit,
+        "rank_note": "rank 0 and 1 are the clip ends; then lower rank = more important. The keys with rank < N are the best N-key summary; `levels` gives the error of each summary size",
+        "levels": keys.levels.iter().map(|(k, p, d)| json!({"keys": k, "max_pos_err_m": r(*p), "max_rot_err_deg": (d * 10.0).round() / 10.0})).collect::<Vec<_>>(),
         "keys": out,
     })
 }
@@ -231,6 +234,7 @@ pub fn report(
     keys: &KeyResult,
     foot_lock: bool,
     yaw_applied_deg: f64,
+    despiked_bone_frames: usize,
 ) -> Report {
     let n = motion.len();
     let mut warnings: Vec<String> = Vec::new();
@@ -245,6 +249,12 @@ pub fn report(
     }
     if !low.is_empty() {
         warnings.push(format!("low visibility (occluded or out of frame, treat as guesses): {}", low.join(", ")));
+    }
+    if input.flipped_frames_upper + input.flipped_frames_lower > 0 {
+        warnings.push(format!(
+            "estimator confused front/back on {} upper-body and {} lower-body frames; mirrored back for continuity, check turns there",
+            input.flipped_frames_upper, input.flipped_frames_lower
+        ));
     }
     if input.longest_gap_s > 0.25 {
         warnings.push(format!("no person detected for up to {:.2}s; bridged by interpolation", input.longest_gap_s));
@@ -282,27 +292,29 @@ pub fn report(
         },
         "root_travel": vec_to_jm(travel),
         "yaw_applied_deg": r(yaw_applied_deg),
+        "despiked_bone_frames": despiked_bone_frames,
         "contacts": contacts_json(contacts),
         "foot_lock": foot_lock,
         "ground": ground,
         "cleanup": cleanup,
-        "keys": {"count": keys.frames.len(), "frames": keys.frames, "max_rot_err_deg": r(keys.max_rot_err_deg), "max_pos_err_m": r(keys.max_pos_err_m)},
+        "keys": {"count": keys.frames.len(), "frames": keys.frames, "by_importance": keys.by_importance, "max_rot_err_deg": r(keys.max_rot_err_deg), "max_pos_err_m": r(keys.max_pos_err_m)},
         "mean_confidence": conf,
         "warnings": warnings,
     });
     let text = format!(
         "ok ref {name} | {n}f@{fps} {secs:.2}s\n\
-         input: {src} src frames @{sfps:.1}fps, {miss} without person, longest gap {gap:.2}s\n\
+         input: {src} src frames @{sfps:.1}fps, {miss} without person, longest gap {gap:.2}s, {spikes} glitch bone-frames repaired\n\
          root: travel left {tx:+.2} fwd {tf:+.2} up {tu:+.2} m | standing hips height {hh:.2}m | turned {yaw:+.0}deg to face fwd\n\
          ground: tilt removed {tilt:.1}deg from {sup} support samples\n\
          contacts: {nc} ({who}) | slide {sb:.3}->{sa:.3} m/s | pen {pb:.3}->{pa:.3} m | lock {fl}\n\
-         keys: {nk} (max err {re:.1}deg {pe:.3}m)\n\
+         keys: {nk} (max err {re:.1}deg {pe:.3}m){coarse}\n\
          warn: {warn}",
         fps = motion.fps,
         secs = (n - 1) as f64 / motion.fps,
         src = input.source_frames,
         sfps = input.source_fps,
         miss = input.frames_without_person,
+        spikes = despiked_bone_frames,
         gap = input.longest_gap_s,
         yaw = yaw_applied_deg,
         tilt = ground.tilt_deg,
@@ -325,6 +337,15 @@ pub fn report(
         pa = cleanup.penetration_after_m,
         fl = if foot_lock { "on" } else { "off" },
         nk = keys.frames.len(),
+        coarse = {
+            // Error of the coarse summaries, so the reader knows what a handful of poses captures.
+            let parts: Vec<String> = [4usize, 8, 16]
+                .iter()
+                .filter(|&&k| k < keys.frames.len())
+                .filter_map(|&k| keys.levels.iter().find(|l| l.0 == k).map(|l| format!("top {k}: {:.2}m", l.1)))
+                .collect();
+            if parts.is_empty() { String::new() } else { format!(" | {}", parts.join(", ")) }
+        },
         re = keys.max_rot_err_deg,
         pe = keys.max_pos_err_m,
         warn = if warnings.is_empty() { "none".to_string() } else { warnings.join("; ") },
