@@ -1,3 +1,4 @@
 target/
 .jm/
 *.png
+!examples/renders/*.png
