@@ -78,6 +78,11 @@ def rigify_controls(arm, bones, ik_limbs=()):
             # Rigify's spine controls overlap (each moves several bones), so these
             # are solved together as one block
             e["block"] = "spine"
+            tw = "tweak_" + base
+            if tw in pb:
+                # the FK controls cannot twist neighbouring spine bones against each
+                # other; the tweak control can, so it joins the solve
+                e["dofs"] = [(ctrl, 'r'), (tw, 'r')]
         if base == "spine" and "torso" in pb:
             e["pos_control"] = "torso"
         table[b] = e
@@ -291,6 +296,7 @@ def _rotvec(q):
 
 
 def _solve_block(arm, view_layer, bones, table, pose, pos_bones, cache):
+    import os
     """Solve a group of bones whose controls overlap. Black box: probe how each
     control degree of freedom moves the measured bones (finite differences),
     then damped least squares. The probe is reused across frames and redone
@@ -369,7 +375,12 @@ def _solve_block(arm, view_layer, bones, table, pose, pos_bones, cache):
             cols.append(col)
             pbs[d[0]].matrix_basis = saved[d[0]]
         view_layer.update(); updates += 1
-        return np.array(cols).T
+        Jm = np.array(cols).T
+        if os.environ.get("JM_DEBUG_BLOCK"):
+            print("PROBE", bones, [d for d in dofs if d[2] == 0], "sv", np.linalg.svd(Jm, compute_uv=False).round(3).tolist(), flush=True)
+            if len(bones) == 4:
+                np.set_printoptions(linewidth=250, precision=2, suppress=True); print(Jm, flush=True)
+        return Jm
 
     # IK-style blocks: put the IK control where the end bone should be (exact,
     # from the rest offset between control and bone), then only the swivel is left
@@ -389,45 +400,75 @@ def _solve_block(arm, view_layer, bones, table, pose, pos_bones, cache):
     view_layer.update(); updates += 1
     e = errors()
     last = float(np.abs(e).max())
-    reprobed = False
-    it = 0
     import os
     dbg = os.environ.get("JM_DEBUG_BLOCK")
-    while last > ROT_TOL * 2 and it < 12:
+    fresh = seeded          # is J a probe of the current state?
+    probes = 0
+    it = 0
+    while last > ROT_TOL * 2 and it < 14:
         it += 1
         if dbg:
             print("BLOCK", bones[0], "it", it, "err", round(last, 4), flush=True)
+        saved = {c: pbs[c].matrix_basis.copy() for c in {d[0] for d in dofs}}
         lam = 1e-4
         dx = np.linalg.solve(J.T @ J + lam * np.eye(J.shape[1]), J.T @ e)
         big = float(np.abs(dx).max())
         if big > 0.6:
             dx *= 0.6 / big
-        by_ctrl = {}
-        for d, v in zip(dofs, dx):
-            by_ctrl.setdefault(d[0], []).append((d, float(v)))
-        for c, items in by_ctrl.items():
-            pb = pbs[c]
-            l, q, sc = pb.matrix_basis.decompose()
-            w = Vector((0, 0, 0)); tr = Vector((0, 0, 0))
-            for (cn, kind, k), v in items:
-                if kind == 'r':
-                    w[k] = v
-                else:
-                    tr[k] = v
-            if w.length > 1e-12:
-                q = q @ Quaternion(w.normalized(), w.length)
-            pb.matrix_basis = Matrix.LocRotScale(l + tr, q, sc)
+        def take(step):
+            for c, mb in saved.items():
+                pbs[c].matrix_basis = mb
+            by_ctrl = {}
+            for d, v in zip(dofs, step):
+                by_ctrl.setdefault(d[0], []).append((d, float(v)))
+            for c, items in by_ctrl.items():
+                pb = pbs[c]
+                l, q, sc = pb.matrix_basis.decompose()
+                w = Vector((0, 0, 0)); tr = Vector((0, 0, 0))
+                for (cn, kind, k), v in items:
+                    if kind == 'r':
+                        w[k] = v
+                    else:
+                        tr[k] = v
+                if w.length > 1e-12:
+                    q = q @ Quaternion(w.normalized(), w.length)
+                pb.matrix_basis = Matrix.LocRotScale(l + tr, q, sc)
+        take(dx)
         view_layer.update(); updates += 1
-        e = errors()
-        now = float(np.abs(e).max())
-        if now > last * 0.7 and (not reprobed or (seeded and it < 6)):
-            J = cache[key] = probe()
-            reprobed = True
-            e = errors()
-            now = float(np.abs(e).max())
-        elif now > last * 0.98:
-            break
+        e2 = errors()
+        now = float(np.abs(e2).max())
+        halvings = 0
+        while now >= last and fresh and halvings < 4:   # backtrack along a trusted direction
+            halvings += 1
+            dx = dx * 0.5
+            take(dx)
+            view_layer.update(); updates += 1
+            e2 = errors()
+            now = float(np.abs(e2).max())
+        if now > last * 0.7:
+            if fresh:
+                if now >= last:          # a fresh probe could not improve: keep the better state and stop
+                    for c, mb in saved.items():
+                        pbs[c].matrix_basis = mb
+                    view_layer.update(); updates += 1
+                    break
+                if now > last * 0.98:
+                    last = now
+                    break
+            elif probes < 3:
+                if now >= last:
+                    for c, mb in saved.items():
+                        pbs[c].matrix_basis = mb
+                    now = last
+                J = cache[key] = probe()
+                probes += 1
+                fresh = True
+                e = errors()
+                last = float(np.abs(e).max())
+                continue
+        e = e2
         last = now
+        fresh = False
     return it, updates
 
 
@@ -533,6 +574,7 @@ def _apply_controls(arm, tracks, n, f0, scale, table, props, notes, act_name, re
     err_rot = {b: 0.0 for b in tmap}
     err_rot_f = {b: None for b in tmap}
     err_pos = {b: 0.0 for b in tmap if b in pos_bones or table[b].get("match_pos")}
+    err_head = {b: 0.0 for b in tmap}
     iters_used = 0
     updates = 0
     jac_cache = {}
@@ -586,8 +628,9 @@ def _apply_controls(arm, tracks, n, f0, scale, table, props, notes, act_name, re
             a = math.degrees(a)
             if a > err_rot[b]:
                 err_rot[b], err_rot_f[b] = a, f0 + i
+            d = (pose[b].translation - meas.matrix.translation).length * scale
+            err_head[b] = max(err_head[b], d)
             if b in err_pos:
-                d = (pose[b].translation - meas.matrix.translation).length * scale
                 err_pos[b] = max(err_pos[b], d)
         for c in controls:
             pb = arm.pose.bones[c]
@@ -615,11 +658,22 @@ def _apply_controls(arm, tracks, n, f0, scale, table, props, notes, act_name, re
     for mod in muted:
         mod.show_viewport = True
     follow = {}
+    ik_report = {}
     for b in tmap:
-        e = {"control": table[b]["control"] or "(none, passive)", "rot_err_deg_max": round(err_rot[b], 3)}
+        e = {"control": table[b]["control"] or "(none, passive)", "rot_err_deg_max": round(err_rot[b], 3),
+             "head_err_m_max": round(err_head[b], 5)}
         if b in err_pos:
             e["pos_err_m_max"] = round(err_pos[b], 5)
-        if err_rot[b] > 1.0 or err_pos.get(b, 0) > 0.002:
+        blk = str(table[b].get("block", ""))
+        if blk.startswith("ik_"):
+            # an IK limb has one free parameter (the swivel); bone twist is the rig's
+            # own. Judge it by where the joints are and by the end bone's rotation.
+            ik_report.setdefault(blk[3:], {})[b] = e
+            ok = err_head[b] <= 0.01 and (not table[b].get("match_pos") or err_rot[b] <= 1.0)
+            if not ok:
+                e["frame"] = err_rot_f[b]
+                follow[b] = e
+        elif err_rot[b] > 1.0 or err_pos.get(b, 0) > 0.002:
             e["frame"] = err_rot_f[b]
             follow[b] = e
     worst_b = max(err_rot, key=lambda k: err_rot[k])
@@ -628,7 +682,9 @@ def _apply_controls(arm, tracks, n, f0, scale, table, props, notes, act_name, re
         "control_follow_worst": {"bone": worst_b, "control": table[worst_b]["control"],
                                  "deg": round(err_rot[worst_b], 3), "frame": err_rot_f[worst_b]},
         "control_follow_over_tolerance": follow,
-        "control_follow_tolerance": {"rot_deg": 1.0, "pos_m": 0.002},
+        "control_follow_tolerance": {"rot_deg": 1.0, "pos_m": 0.002,
+                                     "ik_limbs": "joint position 0.01 m, end bone rotation 1 deg"},
+        "ik_limbs": ik_report,
         "solver": {"max_iters_used": iters_used, "max_iters": MAX_ITERS, "depsgraph_updates": updates},
         "props_set": prop_done,
     }
@@ -636,7 +692,7 @@ def _apply_controls(arm, tracks, n, f0, scale, table, props, notes, act_name, re
 
 # ----------------------------------------------------------------- entry ---
 def apply_clip(arm, clip, action=None, start_frame=None, replace=True, controls=None,
-               take_snapshot=True, ik="auto"):
+               take_snapshot=True, ik="none"):
     t0 = time.time()
     if clip.get("format") != "jm.clip/1":
         raise ValueError(f"expected format jm.clip/1, got {clip.get('format')!r}")
@@ -664,8 +720,9 @@ def apply_clip(arm, clip, action=None, start_frame=None, replace=True, controls=
         warnings.append("armature object has non-uniform scale; loc tracks may be off")
 
     names = [t["bone"] for t in tracks]
-    # which limbs get IK controls (control rigs only): "auto" = limbs the clip
-    # marks as in contact, "none", "legs", "arms", "all"
+    # which limbs get IK controls (Rigify only, experimental, see SHORTCUTS.md B4):
+    # "none" (default, FK controls), "auto" = limbs the clip marks as in contact,
+    # "legs", "arms", "all". A limb whose IK controls cannot follow goes back to FK.
     ik_limbs = []
     if "rig_id" in arm.data and ik != "none":
         contact_bones = {c.get("bone") for c in clip.get("contacts") or []}

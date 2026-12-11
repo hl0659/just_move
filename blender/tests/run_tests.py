@@ -70,16 +70,15 @@ def test_rig(key):
         # control, and fingers, knees and elbows only bend (see SHORTCUTS.md B-rows)
         kw = dict(exclude=("DEF-spine.005",), bend_only=("f_", "thumb", "shin", "forearm"))
     clip = synth.make_clip(rig, frames=24, name=f"synth_{key}", **kw)
-    if key == "rigify":
-        # mark the feet as contacts so the legs go through IK controls
-        clip["contacts"] = [{"effector": f"foot.{s}", "bone": f"DEF-foot.{s}", "start": 0, "end": 23} for s in "LR"]
     res = call("clip.apply", clip=clip, armature=arm, start_frame=1)
     if key == "rigify":
         ob = bpy.data.objects[arm]
         paths = {fc.data_path for fc in _fcurves(ob.animation_data.action)}
-        check(any('"foot_ik.L"' in p and p.endswith("location") for p in paths), "Rigify legs keyed on IK foot controls")
-        check(any('"upper_arm_fk.L"' in p for p in paths), "Rigify arms keyed on FK controls")
+        check(any('"upper_arm_fk.L"' in p for p in paths) and any('"thigh_fk.L"' in p for p in paths),
+              "Rigify limbs keyed on FK controls")
+        check(any('"torso"' in p and p.endswith("location") for p in paths), "Rigify root motion keyed on the torso control")
         check(not any('"DEF-' in p or '"ORG-' in p or '"MCH-' in p for p in paths), "no keys on deform or mechanism bones")
+        check(not res["control_follow_over_tolerance"], "every tracked bone followed its control within tolerance")
     print("  apply:", json.dumps({k: res[k] for k in res if k not in ("notes", "props_set")})[:900], flush=True)
     for n in res.get("notes", []):
         print("  note:", n)
@@ -127,6 +126,104 @@ def test_rig(key):
     check(not [a for a in bpy.data.actions if a.name.startswith("JM_")], "restore removed the applied action and the snapshot copy")
     summary["seconds"] = round(time.time() - t0, 1)
     return summary
+
+
+def test_measure():
+    """mesh.measure against known answers: sink the character 5 cm and push a hand into the chest."""
+    print("== mesh.measure", flush=True)
+    arm = rigs.load("xbot")
+    rig = call("rig.describe", armature=arm)
+    hips = "mixamorig:Hips"
+    ident = [1, 0, 0, 0]
+    feet = {"foot.L": ["mixamorig:LeftFoot", "mixamorig:LeftToeBase"], "foot.R": ["mixamorig:RightFoot", "mixamorig:RightToeBase"]}
+    hb = next(b for b in rig["bones"] if b["name"] == hips)
+    import numpy as np
+    down_local = (np.array(hb["rest"]).T @ np.array([0, 0, -1.0])).tolist()   # world down in the hips rest frame
+    def clip_for(depth, slide=0.0):
+        side_local = (np.array(hb["rest"]).T @ np.array([1.0, 0, 0])).tolist()
+        loc = [[down_local[k] * depth + side_local[k] * slide * f for k in range(3)] for f in range(4)]
+        return {"format": "jm.clip/1", "name": "sink", "fps": 24, "frame_count": 4,
+                "tracks": [{"bone": hips, "rot": [ident] * 4, "loc": loc}]}
+    call("clip.apply", clip=clip_for(0.0), armature=arm, start_frame=1)
+    m0 = call("mesh.measure", armature=arm, frames=[1, 2, 3, 4], groups=feet)
+    call("clip.apply", clip=clip_for(0.05, slide=0.01), armature=arm, start_frame=1)
+    m1 = call("mesh.measure", armature=arm, frames=[1, 2, 3, 4], groups=feet)
+    d = m0["groups"]["foot.L"]["min_height_m"] - m1["groups"]["foot.L"]["min_height_m"]
+    check(abs(d - 0.05) < 0.001, f"sinking the root 5 cm lowers the measured foot by {d * 100:.2f} cm")
+    check(abs(m1["body"]["floor_penetration_m"] - (0.05 - m0["body"]["min_height_m"])) < 0.001,
+          f"floor penetration reported as {m1['body']['floor_penetration_m']} m")
+    sl = m1["groups"]["foot.L"]["slide_total_m"]
+    check(abs(sl - 0.03) < 0.002, f"sliding the root 1 cm per frame for 3 frames is measured as {sl * 100:.2f} cm of foot slide")
+    check(m1["groups"]["foot.L"]["contact_runs"] == [[1, 4]], "foot contact run covers all frames")
+    # self penetration: rest pose has none, then drive the left hand into the chest
+    groups = {"hand.L": ["mixamorig:LeftHand"] + [b["name"] for b in rig["bones"] if b["name"].startswith("mixamorig:LeftHand") and b["name"] != "mixamorig:LeftHand"],
+              "torso": ["mixamorig:Spine", "mixamorig:Spine1", "mixamorig:Spine2", "mixamorig:Hips"]}
+    call("clip.apply", clip=clip_for(0.0), armature=arm, start_frame=1)
+    p0 = call("mesh.measure", armature=arm, frames=[1], groups=groups, pairs=[["hand.L", "torso"]])["self_penetration"]["hand.L>torso"]
+    check(p0["verts"] == 0, "rest pose: hand does not penetrate the torso")
+    ob = bpy.data.objects[arm]
+    # put the hand bone in the middle of the chest (glTF bones are not connected, so it can be moved)
+    hand = ob.pose.bones["mixamorig:LeftHand"]
+    bpy.context.scene.frame_set(1)
+    m = hand.matrix.copy()
+    m.translation = ob.pose.bones["mixamorig:Spine2"].head
+    hand.matrix = m
+    hand.keyframe_insert("location", frame=1)
+    bpy.context.scene.frame_set(1)
+    best = call("mesh.measure", armature=arm, frames=[1], groups=groups, pairs=[["hand.L", "torso"]])["self_penetration"]["hand.L>torso"]
+    check(best["verts"] > 0 and best["max_depth_m"] > 0.005,
+          f"a hand moved into the chest is detected (deepest {best['max_depth_m']} m, {best['verts']} hand vertices inside)")
+
+
+def test_addon():
+    print("== add-on", flush=True)
+    import justmove_bridge
+    try:
+        justmove_bridge.register()
+        ok = hasattr(bpy.ops.justmove, "start") and "JM_PT_panel" in dir(bpy.types)
+        justmove_bridge.unregister()
+    except Exception as e:
+        ok = False
+        print("   ", e)
+    check(ok, "add-on registers and unregisters its operators and panel")
+
+
+def test_headless():
+    """Real process, real socket: start headless.py, talk to it, shut it down."""
+    import socket
+    import subprocess
+    print("== headless server", flush=True)
+    srv = socket.socket(); srv.bind(("127.0.0.1", 0)); port = srv.getsockname()[1]; srv.close()
+    proc = subprocess.Popen([sys.executable, os.path.join(os.path.dirname(HERE), "headless.py"), "--port", str(port),
+                             "--open", rigs.fetch("cesium_man")], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+    ready = False
+    t0 = time.time()
+    while time.time() - t0 < 60:
+        line = proc.stdout.readline()
+        if "JM_BRIDGE_READY" in line:
+            ready = True
+            break
+        if not line and proc.poll() is not None:
+            break
+    check(ready, "headless.py prints JM_BRIDGE_READY")
+    if ready:
+        c = socket.create_connection(("127.0.0.1", port)); f = c.makefile("rwb")
+        def rpc(i, m, **p):
+            f.write((json.dumps({"id": i, "method": m, "params": p}) + "\n").encode()); f.flush()
+            return json.loads(f.readline())
+        r = rpc(1, "rig.describe")
+        check(r["ok"] and r["result"]["format"] == "jm.rig/1" and len(r["result"]["bones"]) == 19, "rig.describe over the socket")
+        clip = synth.make_clip(r["result"], frames=8, name="sock")
+        r = rpc(2, "clip.apply", clip=clip)
+        check(r["ok"] and r["result"]["verify_max_error_m"] < 0.001, "clip.apply over the socket verifies")
+        r = rpc(3, "shutdown")
+        check(r["ok"], "shutdown accepted")
+        c.close()
+    try:
+        proc.wait(timeout=15)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+    check(proc.returncode == 0, "headless server exits cleanly")
 
 
 def test_errors():
@@ -179,6 +276,10 @@ if __name__ == "__main__":
             import traceback; traceback.print_exc()
             FAILS.append(f"{k}: crashed: {e}")
             results.append({"rig": k, "crashed": str(e)})
+    if not argv:
+        test_measure()
+        test_addon()
+        test_headless()
     test_errors()
     test_socket()
     with open(os.path.join(OUT, "summary.json"), "w") as fh:

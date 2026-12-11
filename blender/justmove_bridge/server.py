@@ -41,7 +41,7 @@ def m_clip_apply(p):
         raise ValueError("params.clip must be a jm.clip/1 object or a path to one")
     return apply.apply_clip(_arm(p), clip, action=p.get("action"), start_frame=p.get("start_frame"),
                             replace=p.get("replace", True), controls=p.get("controls"),
-                            take_snapshot=p.get("snapshot", True), ik=p.get("ik", "auto"))
+                            take_snapshot=p.get("snapshot", True), ik=p.get("ik", "none"))
 
 
 def m_render_views(p):

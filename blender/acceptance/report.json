@@ -23,7 +23,7 @@
     "67 bones were posed or animated before; all bones were reset to rest first (the previous state is in the snapshot)"
    ],
    "warnings": [],
-   "seconds": 0.08
+   "seconds": 0.09
   },
   "sheet": "feral_roar_xbot.png",
   "sheet_rows_frames": [
@@ -41,7 +41,7 @@
    "side",
    "three_quarter"
   ],
-  "render_seconds": 3.78,
+  "render_seconds": 3.83,
   "render_engine": "CYCLES",
   "mesh": {
    "frames": [
@@ -94,6 +94,385 @@
    "meshes": [
     "Beta_Joints",
     "Beta_Surface"
+   ],
+   "empty_groups": []
+  }
+ },
+ "cesium_man": {
+  "clip": "feral_roar_cesium_man.clip.json",
+  "apply": {
+   "action": "JM_feral_roar",
+   "frames": [
+    1,
+    97
+   ],
+   "verify_max_error_m": 1e-06,
+   "verify_worst": {
+    "bone": "leg_joint_L_3",
+    "frame": 97,
+    "error_m": 1e-06
+   },
+   "verify_points": 24,
+   "mode": "direct",
+   "rig_family": "plain",
+   "tracks": 17,
+   "keys_written": 1746,
+   "snapshot": 1,
+   "notes": [
+    "19 bones were posed or animated before; all bones were reset to rest first (the previous state is in the snapshot)"
+   ],
+   "warnings": [],
+   "seconds": 0.03
+  },
+  "sheet": "feral_roar_cesium_man.png",
+  "sheet_rows_frames": [
+   1,
+   15,
+   18,
+   30,
+   43,
+   70,
+   82,
+   97
+  ],
+  "sheet_cols_views": [
+   "front",
+   "side",
+   "three_quarter"
+  ],
+  "render_seconds": 3.35,
+  "render_engine": "CYCLES",
+  "mesh": {
+   "frames": [
+    1,
+    97
+   ],
+   "frames_measured": 97,
+   "floor_z": 0.0,
+   "contact_eps_m": 0.01,
+   "body": {
+    "min_height_m": -0.0003,
+    "floor_penetration_m": 0.0003,
+    "frame": 32
+   },
+   "groups": {
+    "foot.L": {
+     "min_height_m": -0.0003,
+     "floor_penetration_m": 0.0003,
+     "lowest_frame": 32,
+     "contact_runs": [
+      [
+       1,
+       97
+      ]
+     ],
+     "slide_total_m": 0.0018,
+     "slide_max_step": {
+      "m": 0.00027,
+      "frame": 26
+     }
+    },
+    "foot.R": {
+     "min_height_m": -0.0002,
+     "floor_penetration_m": 0.0002,
+     "lowest_frame": 32,
+     "contact_runs": [
+      [
+       1,
+       97
+      ]
+     ],
+     "slide_total_m": 0.0018,
+     "slide_max_step": {
+      "m": 0.00027,
+      "frame": 4
+     }
+    }
+   },
+   "self_penetration": {},
+   "meshes": [
+    "Cesium_Man"
+   ],
+   "empty_groups": []
+  }
+ },
+ "seed_san": {
+  "clip": "feral_roar_seed_san.clip.json",
+  "apply": {
+   "action": "JM_feral_roar",
+   "frames": [
+    1,
+    97
+   ],
+   "verify_max_error_m": 2e-06,
+   "verify_worst": {
+    "bone": "foot.R",
+    "frame": 97,
+    "error_m": 2e-06
+   },
+   "verify_points": 24,
+   "mode": "direct",
+   "rig_family": "plain",
+   "tracks": 49,
+   "keys_written": 4850,
+   "snapshot": 1,
+   "notes": [
+    "132 bones were posed or animated before; all bones were reset to rest first (the previous state is in the snapshot)"
+   ],
+   "warnings": [],
+   "seconds": 0.09
+  },
+  "sheet": "feral_roar_seed_san.png",
+  "sheet_rows_frames": [
+   1,
+   15,
+   18,
+   30,
+   43,
+   70,
+   82,
+   97
+  ],
+  "sheet_cols_views": [
+   "front",
+   "side",
+   "three_quarter"
+  ],
+  "render_seconds": 5.21,
+  "render_engine": "CYCLES",
+  "mesh": {
+   "frames": [
+    1,
+    97
+   ],
+   "frames_measured": 97,
+   "floor_z": 0.0,
+   "contact_eps_m": 0.01,
+   "body": {
+    "min_height_m": -0.0002,
+    "floor_penetration_m": 0.0002,
+    "frame": 23
+   },
+   "groups": {
+    "foot.L": {
+     "min_height_m": -0.0002,
+     "floor_penetration_m": 0.0002,
+     "lowest_frame": 23,
+     "contact_runs": [
+      [
+       1,
+       97
+      ]
+     ],
+     "slide_total_m": 0.0001,
+     "slide_max_step": {
+      "m": 0.0,
+      "frame": 97
+     }
+    },
+    "foot.R": {
+     "min_height_m": -0.0002,
+     "floor_penetration_m": 0.0002,
+     "lowest_frame": 23,
+     "contact_runs": [
+      [
+       1,
+       97
+      ]
+     ],
+     "slide_total_m": 0.0001,
+     "slide_max_step": {
+      "m": 0.0,
+      "frame": 97
+     }
+    }
+   },
+   "self_penetration": {},
+   "meshes": [
+    "hair",
+    "hair_tail",
+    "head",
+    "robo_arm",
+    "wear"
+   ],
+   "empty_groups": []
+  }
+ },
+ "rigify": {
+  "clip": "feral_roar_rigify.clip.json",
+  "apply": {
+   "action": "JM_feral_roar",
+   "frames": [
+    1,
+    97
+   ],
+   "verify_max_error_m": 0.002896,
+   "verify_worst": {
+    "bone": "DEF-hand.R",
+    "frame": 97,
+    "error_m": 0.002896
+   },
+   "verify_points": 24,
+   "mode": "controls (closed loop)",
+   "rig_family": "rigify",
+   "tracks": 51,
+   "keys_written": 5533,
+   "snapshot": 1,
+   "notes": [
+    "Rigify IK/FK switches keyed on the first frame: IK controls keyed for no limbs, FK controls for the other 4 limbs",
+    "IK controls could not follow the clip on ['foot.L', 'foot.R'] (worst {'DEF-shin.L': {'control': 'thigh_ik.L', 'rot_err_deg_max': 11.649, 'head_err_m_max': 0.0717, 'frame': 18}, 'DEF-shin.R': {'control': 'thigh_ik.R', 'rot_err_deg_max': 11.67, 'head_err_m_max': 0.08601, 'frame': 18}}); those limbs were redone with FK controls"
+   ],
+   "warnings": [],
+   "seconds": 42.47,
+   "controls_keyed": 56,
+   "control_follow_worst": {
+    "bone": "DEF-f_index.01.L",
+    "control": "f_index.01.L",
+    "deg": 24.125,
+    "frame": 49
+   },
+   "control_follow_over_tolerance": {
+    "DEF-f_index.01.L": {
+     "control": "f_index.01.L",
+     "rot_err_deg_max": 24.125,
+     "head_err_m_max": 0.00283,
+     "frame": 49
+    },
+    "DEF-thumb.01.L": {
+     "control": "thumb.01.L",
+     "rot_err_deg_max": 12.034,
+     "head_err_m_max": 0.00282,
+     "frame": 36
+    },
+    "DEF-f_middle.01.L": {
+     "control": "f_middle.01.L",
+     "rot_err_deg_max": 7.377,
+     "head_err_m_max": 0.00282,
+     "frame": 38
+    },
+    "DEF-f_ring.01.L": {
+     "control": "f_ring.01.L",
+     "rot_err_deg_max": 11.348,
+     "head_err_m_max": 0.00282,
+     "frame": 36
+    },
+    "DEF-f_pinky.01.L": {
+     "control": "f_pinky.01.L",
+     "rot_err_deg_max": 23.01,
+     "head_err_m_max": 0.00283,
+     "frame": 37
+    },
+    "DEF-f_index.01.R": {
+     "control": "f_index.01.R",
+     "rot_err_deg_max": 23.76,
+     "head_err_m_max": 0.00302,
+     "frame": 63
+    },
+    "DEF-thumb.01.R": {
+     "control": "thumb.01.R",
+     "rot_err_deg_max": 12.034,
+     "head_err_m_max": 0.00301,
+     "frame": 36
+    },
+    "DEF-f_middle.01.R": {
+     "control": "f_middle.01.R",
+     "rot_err_deg_max": 7.186,
+     "head_err_m_max": 0.00302,
+     "frame": 52
+    },
+    "DEF-f_ring.01.R": {
+     "control": "f_ring.01.R",
+     "rot_err_deg_max": 11.51,
+     "head_err_m_max": 0.00302,
+     "frame": 35
+    },
+    "DEF-f_pinky.01.R": {
+     "control": "f_pinky.01.R",
+     "rot_err_deg_max": 22.903,
+     "head_err_m_max": 0.00301,
+     "frame": 36
+    }
+   },
+   "control_follow_tolerance": {
+    "rot_deg": 1.0,
+    "pos_m": 0.002,
+    "ik_limbs": "joint position 0.01 m, end bone rotation 1 deg"
+   },
+   "ik_limbs": {},
+   "solver": {
+    "max_iters_used": 8,
+    "max_iters": 8,
+    "depsgraph_updates": 3797
+   }
+  },
+  "sheet": "feral_roar_rigify.png",
+  "sheet_rows_frames": [
+   1,
+   15,
+   18,
+   30,
+   43,
+   70,
+   82,
+   97
+  ],
+  "sheet_cols_views": [
+   "front",
+   "side",
+   "three_quarter"
+  ],
+  "render_seconds": 4.13,
+  "render_engine": "CYCLES",
+  "mesh": {
+   "frames": [
+    1,
+    97
+   ],
+   "frames_measured": 97,
+   "floor_z": 0.0,
+   "contact_eps_m": 0.01,
+   "body": {
+    "min_height_m": -0.0057,
+    "floor_penetration_m": 0.0057,
+    "frame": 94
+   },
+   "groups": {
+    "foot.L": {
+     "min_height_m": -0.0057,
+     "floor_penetration_m": 0.0057,
+     "lowest_frame": 94,
+     "contact_runs": [
+      [
+       1,
+       97
+      ]
+     ],
+     "slide_total_m": 0.0042,
+     "slide_max_step": {
+      "m": 0.00033,
+      "frame": 67
+     }
+    },
+    "foot.R": {
+     "min_height_m": -0.0053,
+     "floor_penetration_m": 0.0053,
+     "lowest_frame": 16,
+     "contact_runs": [
+      [
+       1,
+       97
+      ]
+     ],
+     "slide_total_m": 0.004,
+     "slide_max_step": {
+      "m": 0.00032,
+      "frame": 68
+     }
+    }
+   },
+   "self_penetration": {},
+   "meshes": [
+    "ProxyBody"
    ],
    "empty_groups": []
   }
