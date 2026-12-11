@@ -281,3 +281,18 @@ fn step_moves_a_plant_and_contacts_join() {
     let b = lang::parse("#1 clip t fps 30 len 1s\n#2 at 0.5s { head bend 10 }\n# a real comment").unwrap();
     assert_eq!(a.iter().map(|x| &x.0).collect::<Vec<_>>(), b.iter().map(|x| &x.0).collect::<Vec<_>>());
 }
+
+/// A clip length that is not a whole number of frames must not drop the last frame out of a layer
+/// or a contact, and a reference that supplies rotations must not warn about missing twist.
+#[test]
+fn layer_covers_the_last_frame() {
+    let mut s = solver("xbot");
+    s.ref_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/refs");
+    let c = build(&s, "clip walk fps 30 len 2.933s base stand\nref walk from \"demo_walk.json\"\nlayer walk 0s..2.933s contacts");
+    let n = c.frames.len();
+    let hb = s.driven[s.canon["upper_arm.L"]].bone;
+    let step = c.frames[n - 1].w[hb].angle_between(c.frames[n - 2].w[hb]).to_degrees();
+    assert!(step < 5.0, "last frame jumps by {step} degrees");
+    assert!(c.frames[n - 1].ik.len() >= 1, "pins dropped on the last frame");
+    assert!(!c.warnings.iter().any(|w| w.contains("twist") || w.contains("head_top")), "{:?}", c.warnings);
+}

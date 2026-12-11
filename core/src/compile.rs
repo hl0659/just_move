@@ -310,6 +310,7 @@ pub fn load_ref(path: &std::path::Path) -> Result<RefData, String> {
     } }
     let mut g: BTreeMap<String, Vec<DQuat>> = BTreeMap::new();
     let mut notes = vec![];
+    let given: Vec<String> = v["rotations"].as_object().map(|o| o.keys().cloned().collect()).unwrap_or_default();
     let frame = |x: DVec3, up: DVec3| -> Option<DQuat> {
         let x = x.normalize_or_zero();
         let z = (up - x * up.dot(x)).normalize_or_zero();
@@ -337,7 +338,7 @@ pub fn load_ref(path: &std::path::Path) -> Result<RefData, String> {
     if let (Some(c), true, true) = (g.get("chest").cloned(), has("neck"), has("head")) {
         let aim = |i: usize, a: &str, b: &str| -> DQuat { let d = (pts[b][i] - pts[a][i]).normalize_or_zero(); let cur = c[i] * DVec3::Z; if d.length() < 0.5 { c[i] } else { (DQuat::from_rotation_arc(cur, d) * c[i]).normalize() } };
         let neck: Vec<DQuat> = (0..n).map(|i| aim(i, "neck", "head")).collect();
-        g.insert("head".into(), if has("head_top") { (0..n).map(|i| aim(i, "head", "head_top")).collect() } else { notes.push("no head_top point: the head follows the neck direction".to_string()); neck.clone() });
+        g.insert("head".into(), if has("head_top") { (0..n).map(|i| aim(i, "head", "head_top")).collect() } else { if !given.iter().any(|k| k == "head") { notes.push("no head_top point: the head follows the neck direction".to_string()); } neck.clone() });
         g.insert("neck".into(), neck);
     }
     for sfx in [".L", ".R"] {
@@ -352,7 +353,7 @@ pub fn load_ref(path: &std::path::Path) -> Result<RefData, String> {
     }
     let mut foot_dir = BTreeMap::new();
     for sfx in [".L", ".R"] { let (f, t) = (format!("foot{sfx}"), format!("toe_tip{sfx}")); if has(&f) && has(&t) { foot_dir.insert(f.clone(), (0..n).map(|i| (pts[&t][i] - pts[&f][i]).normalize_or_zero()).collect()); } }
-    if g.keys().any(|k| k.starts_with("upper_arm")) { notes.push("limb twist is not recoverable from points; limbs use the shortest rotation from the T-pose".into()); }
+    if g.keys().any(|k| (k.contains("_arm") || k.contains("_leg")) && !given.contains(k)) { notes.push("limb twist is not recoverable from points; limbs use the shortest rotation from the T-pose".into()); }
     // explicit rotations win
     if let Some(o) = v["rotations"].as_object() { for (k, arr) in o {
         let q: Vec<DQuat> = arr.as_array().map(|a| a.iter().filter_map(|x| { let c = x.as_array()?; Some(DQuat::from_xyzw(c.get(1)?.as_f64()?, c.get(2)?.as_f64()?, c.get(3)?.as_f64()?, c.first()?.as_f64()?).normalize()) }).collect()).unwrap_or_default();
@@ -686,7 +687,7 @@ impl Solver {
         for d in 0..nd { gbase[d] = (self.driven[d].parent.map_or(DQuat::IDENTITY, |p| gbase[p]) * dbase[d]).normalize(); }
         let layer_bone: Vec<Option<String>> = self.driven.iter().map(|d| if d.kind == Kind::Chain { None } else { Some(d.label.clone()) }).collect();
         for f in 0..nframes {
-            let t = f as f64 / fps;
+            let t = (f as f64 / fps).min(total); // the last frame can land a hair past `len`
             let mut g = vec![DQuat::IDENTITY; nd];
             let mut w = vec![DQuat::IDENTITY; nd];
             let mut root = DVec3::new(val(ROOT, 0, f), -val(ROOT, 1, f), val(ROOT, 2, f));
@@ -771,7 +772,7 @@ impl Solver {
         }
         let mut frames = Vec::with_capacity(nframes);
         for f in 0..nframes {
-            let t = f as f64 / fps;
+            let t = (f as f64 / fps).min(total); // the last frame can land a hair past `len`
             let wfk = &wfk_all[f];
             let heads = &fk_all[f].1;
             let mut over: Vec<Option<DQuat>> = vec![None; nd];
