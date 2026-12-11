@@ -26,6 +26,8 @@ pub enum Stmt {
     Osc { sels: Vec<String>, dof: String, amp: f64, freq: f64, phase: f64, t0: Time, t1: Time },
     Wave { sel: String, dof: String, amp: f64, freq: f64, phase: f64, t0: Time, t1: Time },
     Mark { t: Time, name: String },
+    Ref { name: String, path: String },
+    Layer { name: String, t0: Time, t1: Time, from: Time, speed: f64, gain: f64, contacts: bool },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -34,10 +36,13 @@ enum Tok { W(String), LB, RB, LP, RP, Sep }
 fn tokenize(src: &str) -> Vec<Tok> {
     let mut out = vec![];
     for line in src.lines() {
-        let line = line.split('#').next().unwrap_or("");
+        let line = { let mut q = false; let mut end = line.len(); for (i, c) in line.char_indices() { if c == '"' { q = !q; } else if c == '#' && !q { end = i; break; } } &line[..end] };
         let mut cur = String::new();
         let flush = |cur: &mut String, out: &mut Vec<Tok>| { if !cur.is_empty() { out.push(Tok::W(std::mem::take(cur))); } };
+        let mut quoted = false;
         for c in line.chars() {
+            if c == '"' { quoted = !quoted; continue; }
+            if quoted { cur.push(c); continue; }
             match c {
                 '{' => { flush(&mut cur, &mut out); out.push(Tok::LB) }
                 '}' => { flush(&mut cur, &mut out); out.push(Tok::RB) }
@@ -192,8 +197,21 @@ impl P {
                     _ => { if sels.len() != 1 { return Err("wave takes one chain selector".into()); } Stmt::Wave { sel: sels[0].clone(), dof, amp, freq, phase, t0, t1 } }
                 }
             }
+            "ref" => { let name = self.word("reference name")?; self.expect_word("from")?; Stmt::Ref { name, path: self.word("a file path")? } }
+            "layer" => {
+                let name = self.word("reference name")?;
+                let (t0, t1) = self.range()?;
+                let (mut from, mut speed, mut gain, mut contacts) = (Time::Sec(0.0), 1.0, 1.0, false);
+                while let Some(k) = self.peek_word().map(|s| s.to_string()) {
+                    self.i += 1;
+                    match k.as_str() { "from" => from = self.time()?, "speed" => speed = self.num("speed")?, "gain" => gain = self.num("gain")?, "contacts" => contacts = true,
+                        _ => return Err(format!("unknown layer option '{k}' (from, speed, gain, contacts)")) }
+                }
+                if speed <= 0.0 { return Err("layer speed must be > 0".into()); }
+                Stmt::Layer { name, t0, t1, from, speed, gain, contacts }
+            }
             "mark" => { let t = self.time()?; Stmt::Mark { t, name: self.word("marker name")? } }
-            other => return Err(format!("unknown statement '{other}' (clip pose at contact reach lag spring shake osc wave mark)")),
+            other => return Err(format!("unknown statement '{other}' (clip pose at contact reach lag spring shake osc wave mark ref layer)")),
         };
         self.end()?;
         Ok(s)
@@ -239,7 +257,7 @@ fn render(toks: &[Tok]) -> String {
     let mut depth = 0;
     for (i, t) in toks.iter().enumerate() {
         let piece = match t {
-            Tok::W(w) => w.clone(), Tok::LB => { depth += 1; "{".into() } Tok::RB => { depth -= 1; "}".into() }
+            Tok::W(w) => if w.contains(' ') || w.contains('#') { let (a, b) = w.split_once(':').unwrap_or(("", w)); if a.is_empty() { format!("\"{b}\"") } else { format!("{a}:\"{b}\"") } } else { w.clone() }, Tok::LB => { depth += 1; "{".into() } Tok::RB => { depth -= 1; "}".into() }
             Tok::LP => "(".into(), Tok::RP => ")".into(),
             Tok::Sep => { if depth > 0 && !matches!(toks.get(i + 1), Some(Tok::RB) | Some(Tok::Sep)) && !matches!(toks.get(i.wrapping_sub(1)), Some(Tok::LB)) { ";".into() } else { continue } }
         };

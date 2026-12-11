@@ -12,10 +12,41 @@ fn rest_matrix(head: DVec3, tail: DVec3, roll: f64) -> [[f64; 3]; 3] {
     [[m.x_axis.x, m.y_axis.x, m.z_axis.x], [m.x_axis.y, m.y_axis.y, m.z_axis.y], [m.x_axis.z, m.y_axis.z, m.z_axis.z]]
 }
 
+/// A quadruped with a tail, ears and a jaw, and no humanoid bone names. Faces -Y.
+fn wolf() -> RigJson {
+    let v = DVec3::new;
+    let mut bones: Vec<RigBoneJson> = vec![];
+    let mut add = |n: &str, p: Option<&str>, h: DVec3, t: DVec3, deform: bool| bones.push(RigBoneJson { name: n.into(), parent: p.map(|s| s.into()), head: h.to_array(), tail: t.to_array(), rest: rest_matrix(h, t, 0.3), deform, connected: false, inherit_rotation: true });
+    add("root", None, v(0.0, 0.0, 0.0), v(0.0, 0.2, 0.0), false);
+    add("body_base", Some("root"), v(0.0, 0.45, 0.72), v(0.0, 0.3, 0.74), true);
+    let spine = [v(0.0, 0.3, 0.74), v(0.0, 0.1, 0.75), v(0.0, -0.1, 0.75), v(0.0, -0.3, 0.76), v(0.0, -0.42, 0.8)];
+    let mut par = "body_base".to_string();
+    for i in 0..4 { let n = format!("back_{:02}", i + 1); add(&n, Some(&par), spine[i], spine[i + 1], true); par = n; }
+    add("throat_01", Some("back_04"), v(0.0, -0.42, 0.8), v(0.0, -0.54, 0.9), true);
+    add("throat_02", Some("throat_01"), v(0.0, -0.54, 0.9), v(0.0, -0.64, 0.98), true);
+    add("skull", Some("throat_02"), v(0.0, -0.64, 0.98), v(0.0, -0.86, 0.96), true);
+    add("mandible", Some("skull"), v(0.0, -0.66, 0.94), v(0.0, -0.84, 0.91), true);
+    for (s, sx) in [("l", 1.0), ("r", -1.0)] {
+        add(&format!("ear_{s}"), Some("skull"), v(0.05 * sx, -0.66, 1.02), v(0.07 * sx, -0.65, 1.12), true);
+        let f = [v(0.11 * sx, -0.36, 0.7), v(0.11 * sx, -0.33, 0.42), v(0.11 * sx, -0.36, 0.12), v(0.11 * sx, -0.4, 0.03), v(0.11 * sx, -0.47, 0.0)];
+        let names = ["fore_upper", "fore_lower", "fore_wrist", "fore_paw"];
+        let mut par = "back_04".to_string();
+        for i in 0..4 { let n = format!("{}_{s}", names[i]); add(&n, Some(&par), f[i], f[i + 1], true); par = n; }
+        let h = [v(0.1 * sx, 0.42, 0.68), v(0.1 * sx, 0.34, 0.42), v(0.1 * sx, 0.5, 0.2), v(0.1 * sx, 0.46, 0.04), v(0.1 * sx, 0.39, 0.0)];
+        let names = ["rear_upper", "rear_lower", "rear_hock", "rear_paw"];
+        let mut par = "body_base".to_string();
+        for i in 0..4 { let n = format!("{}_{s}", names[i]); add(&n, Some(&par), h[i], h[i + 1], true); par = n; }
+    }
+    let mut par = "body_base".to_string();
+    for i in 0..5 { let n = format!("tail_{:02}", i + 1); let h = v(0.0, 0.47 + 0.11 * i as f64, 0.7 - 0.06 * i as f64); add(&n, Some(&par), h, h + v(0.0, 0.11, -0.06), true); par = n; }
+    RigJson { format: "jm.rig/1".into(), name: "demo_wolf".into(), ground_z: Some(0.0), bones }
+}
+
 /// style: "mixamo" (T-pose, Mixamo names) or "ue" (A-pose, Unreal-style names, root bone,
 /// twist bones, jaw, tail, rolled bones).
 pub fn demo_rig(style: &str) -> Result<RigJson, String> {
-    let ue = match style { "mixamo" => false, "ue" => true, _ => return Err("demo rig style must be 'mixamo' or 'ue'".into()) };
+    if style == "wolf" { return Ok(wolf()); }
+    let ue = match style { "mixamo" => false, "ue" => true, _ => return Err("demo rig style must be mixamo, ue or wolf".into()) };
     let v = DVec3::new;
     // (key, parent, head, tail, sided)
     let mut spec: Vec<(String, Option<String>, DVec3, DVec3, bool)> = vec![];

@@ -164,6 +164,12 @@ pub struct Profile {
     pub height: f64,
     pub map: BTreeMap<String, MapEntry>,
     pub chains: BTreeMap<String, Vec<String>>,
+    /// True when the rig maps as an upright humanoid. False = creature/generic rig: chains only.
+    #[serde(default = "yes")]
+    pub humanoid: bool,
+    /// The bone that `root` moves: hips on a humanoid, the main body bone on anything else.
+    #[serde(default)]
+    pub root_bone: Option<String>,
     pub unmapped_required: Vec<String>,
     pub warnings: Vec<String>,
 }
@@ -499,57 +505,86 @@ fn map_fingers(m: &mut Mapper, hand: usize, side: Side, sfx: &str) {
 }
 
 fn finish(rig: &Rig, mut m: Mapper, mut extra: Vec<String>) -> Profile {
-    // chains from unmapped runs
+    // Is this really an upright humanoid? Required bones present, and the torso rises from hips to arms.
+    let mut missing = vec![];
+    for (n, _, _, req) in canon::all_canon_names() { if req && !m.map.contains_key(&n) { missing.push(n); } }
+    let upright = match (m.get("hips"), m.get("head")) {
+        (Some(h), Some(t)) => (rig.bones[t].head - rig.bones[h].head).normalize_or_zero().z > 0.6,
+        _ => false,
+    };
+    let humanoid = missing.is_empty() && upright;
+    if !humanoid {
+        let had = m.map.len();
+        m.map.clear();
+        for u in m.used.iter_mut() { *u = false; }
+        m.warnings.clear();
+        extra.clear();
+        m.warnings.push(if had > 8 && !upright { "bone names look humanoid but the body is not upright; treated as a creature rig (chains only)".to_string() }
+            else { format!("not a humanoid (missing: {}); treated as a creature rig: every bone is in a named chain", missing.join(" ")) });
+    }
+    // Every remaining animatable bone goes into a named chain (a run of single-child bones).
     let mut chains: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    let mapped_fingers: Vec<usize> = m.map.iter().filter(|(k, _)| matches!(canon::kind_of(k), Some((Kind::Thumb(_) | Kind::Finger(..), _)))).filter_map(|(_, e)| rig.find(&e.bone)).collect();
-    let mut in_chain = vec![false; rig.bones.len()];
+    let mixed = rig.bones.iter().any(|b| b.deform) && rig.bones.iter().any(|b| !b.deform);
+    let eligible: Vec<bool> = (0..rig.bones.len()).map(|b| !m.used[b] && !m.info[b].junk && (rig.bones[b].deform || !mixed)).collect();
+    let elig_kids = |b: usize| -> Vec<usize> { rig.bones[b].children.iter().copied().filter(|&c| eligible[c]).collect() };
     for b in 0..rig.bones.len() {
-        if m.used[b] || in_chain[b] || !rig.bones[b].deform { continue; }
+        if !eligible[b] { continue; }
+        if let Some(p) = rig.bones[b].parent { if eligible[p] && elig_kids(p).len() == 1 { continue; } }
+        let mut ch = vec![b];
+        let mut cur = b;
+        loop { let k = elig_kids(cur); if k.len() != 1 { break; } cur = k[0]; ch.push(cur); }
         let ni = &m.info[b];
-        if ni.junk { continue; }
-        if mapped_fingers.iter().any(|&f| rig.is_ancestor(f, b)) { continue; }
-        if let Some(p) = rig.bones[b].parent { if in_chain[p] { continue; } }
-        // must hang off something mapped (directly or not) and not have mapped descendants
-        if rig.descendants(b).iter().any(|&d| m.used[d]) { continue; }
-        let used = &m.used; let info = &m.info;
-        let ch = chain_from(rig, b, &|c| used[c] || info[c].junk);
-        let hint = ["tail", "ear", "wing", "hair", "tentacle", "antenna", "tongue", "cape", "skirt", "fin", "whisker", "horn"].iter().any(|h| ni.joined.contains(h));
-        if ch.len() < 2 && !hint { continue; }
-        for &c in &ch { in_chain[c] = true; }
-        let stem = { let s = strip_digits(&ni.joined); if s.is_empty() { "chain".to_string() } else { s } };
+        let alpha = |t: &String| !t.chars().all(|c| c.is_ascii_digit());
+        let mut common: Vec<String> = vec![];
+        for (i, t) in ni.tokens.iter().enumerate() {
+            if ch.iter().all(|&c| m.info[c].tokens.get(i) == Some(t)) { if alpha(t) { common.push(t.clone()); } } else { break; }
+        }
+        let stem = if !common.is_empty() { common.join("_") } else { let s = strip_digits(&ni.joined); if s.is_empty() { "chain".to_string() } else { s } };
         let sfx = match ni.side { Side::L => ".L", Side::R => ".R", Side::C => "" };
         let mut name = format!("{stem}{sfx}");
         let mut k = 2;
         while chains.contains_key(&name) { name = format!("{stem}{k}{sfx}"); k += 1; }
         chains.insert(name, ch.iter().map(|&c| rig.bones[c].name.clone()).collect());
     }
-    let mut unmapped_required = vec![];
-    for (n, _, _, req) in canon::all_canon_names() { if req && !m.map.contains_key(&n) { unmapped_required.push(n); } }
+    // body root: hips, or the deepest bone that still carries at least 80% of the skeleton
+    let root_bone = match m.get("hips") {
+        Some(h) => Some(h),
+        None => {
+            let total = rig.bones.len();
+            let mut best: Option<usize> = None;
+            for b in 0..total { if !eligible[b] { continue; } if (rig.descendants(b).len() + 1) * 10 >= total * 8 || best.is_none() && rig.bones[b].parent.is_none() { if best.map_or(true, |x| rig.is_ancestor(x, b)) { best = Some(b); } } }
+            best.or((0..total).find(|&b| eligible[b]))
+        }
+    }.map(|b| rig.bones[b].name.clone());
+    let unmapped_required: Vec<String> = if humanoid { vec![] } else { missing };
     // facing check
     for foot in ["foot.L", "foot.R"] {
         if let Some(b) = m.get(foot) { if rig.dir(b).y > 0.3 { extra.push("feet point toward +Y: the rig may not face -Y (core assumes -Y forward)".into()); break; } }
     }
     if rig.tails_fixed > 0 { extra.push(format!("{} bone tails looked wrong and were rebuilt from child positions", rig.tails_fixed)); }
-    for (k, e) in &m.map { if e.score < 0.45 { extra.push(format!("low confidence: {k} -> {} ({:.2})", e.bone, e.score)); } }
     m.warnings.extend(extra);
     Profile {
         format: "jm.profile/1".into(), rig_name: rig.name.clone(), rig_fingerprint: rig.fingerprint.clone(),
-        height: (rig.height * 1000.0).round() / 1000.0, map: m.map, chains, unmapped_required, warnings: m.warnings,
+        height: (rig.height * 1000.0).round() / 1000.0, map: m.map, chains, humanoid, root_bone, unmapped_required, warnings: m.warnings,
     }
 }
 
 pub fn profile_summary(p: &Profile) -> String {
-    let mut s = format!("rig {} height {:.2}m | mapped {} bones, {} chains\n", p.rig_name, p.height, p.map.len(), p.chains.len());
-    let low: Vec<String> = p.map.iter().filter(|(_, e)| e.score < 0.6).map(|(k, e)| format!("{k}={}({:.2})", e.bone, e.score)).collect();
-    let core: Vec<String> = ["hips", "spine", "chest", "upper_chest", "neck", "head", "jaw", "shoulder.L", "upper_arm.L", "lower_arm.L", "hand.L", "upper_leg.L", "lower_leg.L", "foot.L", "toes.L"]
-        .iter().filter_map(|k| p.map.get(*k).map(|e| format!("{k}={}", e.bone))).collect();
-    s += &format!("map: {}\n", core.join(" "));
-    let fl = p.map.keys().filter(|k| k.ends_with(".L") && (k.contains("proximal") || k.contains("distal") || k.contains("intermediate") || k.contains("metacarpal"))).count();
-    let fr = p.map.keys().filter(|k| k.ends_with(".R") && (k.contains("proximal") || k.contains("distal") || k.contains("intermediate") || k.contains("metacarpal"))).count();
-    s += &format!("fingers: L {fl}/15 R {fr}/15\n");
-    if !p.chains.is_empty() { s += &format!("chains: {}\n", p.chains.iter().map(|(k, v)| format!("{k}[{}]", v.len())).collect::<Vec<_>>().join(" ")); }
-    if !low.is_empty() { s += &format!("low: {}\n", low.join(" ")); }
-    if !p.unmapped_required.is_empty() { s += &format!("MISSING required: {}\n", p.unmapped_required.join(" ")); }
+    let mut s = format!("rig {} height {:.2}m | {} | {} canonical bones, {} chains | root bone: {}\n", p.rig_name, p.height,
+        if p.humanoid { "humanoid" } else { "creature (generic)" }, p.map.len(), p.chains.len(), p.root_bone.clone().unwrap_or("none".into()));
+    if p.humanoid {
+        let core: Vec<String> = ["hips", "spine", "chest", "upper_chest", "neck", "head", "jaw", "shoulder.L", "upper_arm.L", "lower_arm.L", "hand.L", "upper_leg.L", "lower_leg.L", "foot.L", "toes.L"]
+            .iter().filter_map(|k| p.map.get(*k).map(|e| format!("{k}={}", e.bone))).collect();
+        s += &format!("map: {}\n", core.join(" "));
+        let cnt = |sfx: &str| p.map.keys().filter(|k| k.ends_with(sfx) && (k.contains("proximal") || k.contains("distal") || k.contains("intermediate") || k.contains("metacarpal"))).count();
+        s += &format!("fingers: L {}/15 R {}/15\n", cnt(".L"), cnt(".R"));
+    }
+    if !p.chains.is_empty() {
+        let shown: Vec<String> = p.chains.iter().take(40).map(|(k, v)| if v.len() == 1 { k.clone() } else { format!("{k}[{}]", v.len()) }).collect();
+        s += &format!("chains: {}{}\n", shown.join(" "), if p.chains.len() > 40 { format!(" (+{} more; see the profile)", p.chains.len() - 40) } else { String::new() });
+    }
+    let low: Vec<String> = p.map.iter().filter(|(_, e)| e.score < 0.45).map(|(k, e)| format!("{k}={}({:.2})", e.bone, e.score)).collect();
+    if !low.is_empty() { s += &format!("low confidence: {}\n", low.join(" ")); }
     for w in &p.warnings { s += &format!("warn: {w}\n"); }
     s
 }

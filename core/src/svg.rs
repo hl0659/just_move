@@ -4,7 +4,8 @@ use crate::compile::{Compiled, Solver};
 pub fn sheet(s: &Solver, c: &Compiled, frames: &[usize]) -> String {
     let h = s.rig.height;
     let cell = 260.0;
-    let scale = cell * 0.72 / h;
+    let ext = |f: &dyn Fn(glam::DVec3) -> f64| { let v: Vec<f64> = s.rig.bones.iter().flat_map(|b| [f(b.head), f(b.tail)]).collect(); v.iter().cloned().fold(f64::MIN, f64::max) - v.iter().cloned().fold(f64::MAX, f64::min) };
+    let scale = cell * 0.72 / h.max(ext(&|p| p.x) * 1.1).max(ext(&|p| p.y) * 1.1);
     let (w, ht) = (cell * frames.len() as f64, cell * 2.0 + 20.0);
     let mut o = format!("<svg xmlns='http://www.w3.org/2000/svg' width='{w}' height='{ht}' viewBox='0 0 {w} {ht}' font-family='sans-serif' font-size='11'><rect width='100%' height='100%' fill='#fff'/>");
     for (i, &f) in frames.iter().enumerate() {

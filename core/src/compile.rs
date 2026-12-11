@@ -28,6 +28,9 @@ pub struct Solver {
     pub canon: BTreeMap<String, usize>,
     pub chains: BTreeMap<String, Vec<usize>>,
     pub warnings: Vec<String>,
+    pub root_bone: Option<usize>,
+    /// Where `ref ... from "file"` paths are resolved.
+    pub ref_dir: std::path::PathBuf,
 }
 
 impl Solver {
@@ -42,7 +45,8 @@ impl Solver {
         for (name, bones) in &profile.chains {
             for (i, bn) in bones.iter().enumerate() {
                 let Some(b) = rig.find(bn) else { return Err(format!("chain {name} names '{bn}', which is not in the rig")); };
-                if role[b].is_none() { role[b] = Some((format!("chain:{name}[{i}]"), Kind::Chain, Side::C, Some((i, bones.len())))); }
+                let side = if name.ends_with(".L") { Side::L } else if name.ends_with(".R") { Side::R } else { Side::C };
+                if role[b].is_none() { role[b] = Some((format!("chain:{name}[{i}]"), Kind::Chain, side, Some((i, bones.len())))); }
             }
         }
         let mut driven: Vec<Driven> = vec![];
@@ -70,9 +74,20 @@ impl Solver {
                 if dir.length() < 0.5 { DQuat::IDENTITY } else { DQuat::from_rotation_arc(dir, t) }
             } else { driven[d].parent.map_or(DQuat::IDENTITY, |p| driven[p].n) };
             driven[d].n = n;
-            if kind == Kind::Chain { let ax = (n * rig.dir(b)).normalize_or_zero(); driven[d].axes[2].1 = if ax.length() > 0.5 { ax } else { DVec3::Y }; }
+            if kind == Kind::Chain {
+                // Chain axes follow the bone's own direction, so "bend" and "side" mean the same
+                // thing on a tail, an ear, a wing or a leg. See docs/LANGUAGE.md.
+                let a = { let a = (n * rig.dir(b)).normalize_or_zero(); if a.length() > 0.5 { a } else { DVec3::Z } };
+                let (bend, sidea) = if a.z.abs() > 0.7 { (DVec3::X * a.z.signum(), DVec3::Y * a.z.signum()) } else {
+                    let target = if side == Side::C { DVec3::X } else { -DVec3::Y };
+                    let sg = if DVec3::Z.cross(a).dot(target) >= 0.0 { 1.0 } else { -1.0 };
+                    (a.cross(DVec3::Z).normalize(), DVec3::Z * sg)
+                };
+                driven[d].axes = vec![("side", sidea), ("bend", bend), ("twist", a)];
+            }
         }
-        Ok(Solver { rig, driven, of_bone, canon: canon_ix, chains, warnings })
+        let root_bone = profile.root_bone.as_ref().and_then(|n| rig.find(n)).or(canon_ix.get("hips").map(|&d| driven[d].bone));
+        Ok(Solver { rig, driven, of_bone, canon: canon_ix, chains, warnings, root_bone, ref_dir: std::path::PathBuf::from(".") })
     }
 
     pub fn dof_index(&self, d: usize, dof: &str) -> Option<usize> {
@@ -87,7 +102,22 @@ impl Solver {
     pub fn resolve(&self, sel: &str, warn: &mut Vec<String>) -> Result<(Vec<(usize, f64)>, bool), String> {
         if sel == "root" { return Ok((vec![(ROOT, 1.0)], false)); }
         if sel == "all" { return Ok(((0..self.driven.len()).map(|d| (d, 1.0)).collect(), true)); }
+        if let Some(name) = sel.strip_prefix("bone:") {
+            return match self.rig.find(name).and_then(|b| self.of_bone[b]) {
+                Some(d) => Ok((vec![(d, 1.0)], false)),
+                None => Err(format!("'{name}' is not an animatable bone on this rig (see the profile's map and chains)")),
+            };
+        }
         if let Some(name) = sel.strip_prefix("chain:") {
+            if let Some(base) = name.strip_suffix(".*") {
+                let mut out = vec![];
+                for sfx in [".L", ".R"] { out.extend(self.resolve(&format!("chain:{base}{sfx}"), warn)?.0); }
+                return Ok((out, true));
+            }
+            if let Some((base, idx)) = name.strip_suffix(']').and_then(|n| n.split_once('[')) {
+                let i: usize = idx.parse().map_err(|_| format!("bad chain index in '{sel}'"))?;
+                return match self.chains.get(base).and_then(|v| v.get(i)) { Some(&d) => Ok((vec![(d, 1.0)], false)), None => Err(format!("'{sel}': no such chain bone")) };
+            }
             return match self.chains.get(name) {
                 Some(v) => Ok((v.iter().map(|&d| (d, 1.0 / v.len() as f64)).collect(), true)),
                 None => { warn.push(format!("chain '{name}' is not on this rig; ignored (chains: {})", self.chains.keys().cloned().collect::<Vec<_>>().join(" "))); Ok((vec![], true)) }
@@ -245,11 +275,140 @@ fn spring_filter(x: &[f64], fps: f64, f: f64, z: f64) -> Vec<f64> {
     out
 }
 
+/// Reference motion (jm.ref/1) turned into per-bone world rotations relative to the normalized T-pose.
+pub struct RefData {
+    pub fps: f64,
+    pub n: usize,
+    pub g: BTreeMap<String, Vec<DQuat>>,
+    pub foot_dir: BTreeMap<String, Vec<DVec3>>,
+    pub hips: Vec<DVec3>,
+    /// Height of the hip joints (mid of the two thigh heads) above the floor.
+    pub hip_joint_z: Vec<f64>,
+    pub leg_len: f64,
+    pub contacts: Vec<(String, usize, usize)>,
+    pub notes: Vec<String>,
+}
+
+pub fn load_ref(path: &std::path::Path) -> Result<RefData, String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("cannot read reference {}: {e}", path.display()))?;
+    let v: serde_json::Value = serde_json::from_str(&text).map_err(|e| format!("{}: invalid JSON: {e}", path.display()))?;
+    if v["format"] != "jm.ref/1" { return Err(format!("{}: format is not jm.ref/1", path.display())); }
+    let fps = v["fps"].as_f64().ok_or("reference has no fps")?;
+    let n = v["frame_count"].as_u64().ok_or("reference has no frame_count")? as usize;
+    if n == 0 { return Err("reference has no frames".into()); }
+    let mut pts: BTreeMap<String, Vec<DVec3>> = BTreeMap::new();
+    if let Some(o) = v["points"].as_object() { for (k, arr) in o {
+        let p: Vec<DVec3> = arr.as_array().map(|a| a.iter().filter_map(|x| { let c = x.as_array()?; Some(DVec3::new(c.first()?.as_f64()?, c.get(1)?.as_f64()?, c.get(2)?.as_f64()?)) }).collect()).unwrap_or_default();
+        if p.len() != n { return Err(format!("reference point '{k}' has {} samples, expected {n}", p.len())); }
+        pts.insert(k.clone(), p);
+    } }
+    let mut g: BTreeMap<String, Vec<DQuat>> = BTreeMap::new();
+    let mut notes = vec![];
+    let frame = |x: DVec3, up: DVec3| -> Option<DQuat> {
+        let x = x.normalize_or_zero();
+        let z = (up - x * up.dot(x)).normalize_or_zero();
+        if x.length() < 0.5 || z.length() < 0.5 { return None; }
+        Some(DQuat::from_mat3(&glam::DMat3::from_cols(x, z.cross(x), z)).normalize())
+    };
+    let has = |k: &str| pts.contains_key(k);
+    let series = |f: &dyn Fn(usize) -> Option<DQuat>| -> Option<Vec<DQuat>> { (0..n).map(f).collect() };
+    let up_of = |keys: &[&str]| -> Option<String> { keys.iter().find(|k| has(k)).map(|k| k.to_string()) };
+    if has("hips") && has("upper_leg.L") && has("upper_leg.R") {
+        if let Some(up) = up_of(&["spine", "chest", "neck", "head"]) {
+            if let Some(s) = series(&|i| frame(pts["upper_leg.L"][i] - pts["upper_leg.R"][i], pts[&up][i] - pts["hips"][i])) { g.insert("hips".into(), s); }
+        }
+    }
+    if has("upper_arm.L") && has("upper_arm.R") {
+        let lo = up_of(&["chest", "spine", "hips"]); let hi = up_of(&["neck", "head"]);
+        if let (Some(lo), Some(hi)) = (lo, hi) {
+            if let Some(s) = series(&|i| frame(pts["upper_arm.L"][i] - pts["upper_arm.R"][i], pts[&hi][i] - pts[&lo][i])) {
+                if let Some(h) = g.get("hips") { g.insert("spine".into(), (0..n).map(|i| h[i].slerp(s[i], 0.5)).collect()); }
+                g.insert("chest".into(), s.clone()); g.insert("upper_chest".into(), s);
+            }
+        }
+    }
+    // neck and head: the chest frame, re-aimed along neck->head (and head->head_top when given)
+    if let (Some(c), true, true) = (g.get("chest").cloned(), has("neck"), has("head")) {
+        let aim = |i: usize, a: &str, b: &str| -> DQuat { let d = (pts[b][i] - pts[a][i]).normalize_or_zero(); let cur = c[i] * DVec3::Z; if d.length() < 0.5 { c[i] } else { (DQuat::from_rotation_arc(cur, d) * c[i]).normalize() } };
+        let neck: Vec<DQuat> = (0..n).map(|i| aim(i, "neck", "head")).collect();
+        g.insert("head".into(), if has("head_top") { (0..n).map(|i| aim(i, "head", "head_top")).collect() } else { notes.push("no head_top point: the head follows the neck direction".to_string()); neck.clone() });
+        g.insert("neck".into(), neck);
+    }
+    for sfx in [".L", ".R"] {
+        let sx = if sfx == ".L" { 1.0 } else { -1.0 };
+        for (b, child, t) in [("upper_arm", "lower_arm", DVec3::X * sx), ("lower_arm", "hand", DVec3::X * sx), ("upper_leg", "lower_leg", -DVec3::Z), ("lower_leg", "foot", -DVec3::Z)] {
+            let (kb, kc) = (format!("{b}{sfx}"), format!("{child}{sfx}"));
+            if !(has(&kb) && has(&kc)) { continue; }
+            let s: Vec<DQuat> = (0..n).map(|i| { let d = (pts[&kc][i] - pts[&kb][i]).normalize_or_zero(); if d.length() < 0.5 { DQuat::IDENTITY } else { DQuat::from_rotation_arc(t, d) } }).collect();
+            if b == "lower_arm" { g.insert(format!("hand{sfx}"), s.clone()); }
+            g.insert(kb, s);
+        }
+    }
+    let mut foot_dir = BTreeMap::new();
+    for sfx in [".L", ".R"] { let (f, t) = (format!("foot{sfx}"), format!("toe_tip{sfx}")); if has(&f) && has(&t) { foot_dir.insert(f.clone(), (0..n).map(|i| (pts[&t][i] - pts[&f][i]).normalize_or_zero()).collect()); } }
+    if g.keys().any(|k| k.starts_with("upper_arm")) { notes.push("limb twist is not recoverable from points; limbs use the shortest rotation from the T-pose".into()); }
+    // explicit rotations win
+    if let Some(o) = v["rotations"].as_object() { for (k, arr) in o {
+        let q: Vec<DQuat> = arr.as_array().map(|a| a.iter().filter_map(|x| { let c = x.as_array()?; Some(DQuat::from_xyzw(c.get(1)?.as_f64()?, c.get(2)?.as_f64()?, c.get(3)?.as_f64()?, c.first()?.as_f64()?).normalize()) }).collect()).unwrap_or_default();
+        if q.len() != n { return Err(format!("reference rotation '{k}' has {} samples, expected {n}", q.len())); }
+        g.insert(k.clone(), q);
+    } }
+    let hips = pts.get("hips").cloned().unwrap_or(vec![DVec3::ZERO; n]);
+    let hip_joint_z: Vec<f64> = if has("upper_leg.L") && has("upper_leg.R") { (0..n).map(|i| (pts["upper_leg.L"][i].z + pts["upper_leg.R"][i].z) * 0.5).collect() } else { hips.iter().map(|p| p.z).collect() };
+    let mut leg_len = 0.0;
+    if has("upper_leg.L") && has("lower_leg.L") && has("foot.L") {
+        let mut ls: Vec<f64> = (0..n).map(|i| (pts["lower_leg.L"][i] - pts["upper_leg.L"][i]).length() + (pts["foot.L"][i] - pts["lower_leg.L"][i]).length()).collect();
+        ls.sort_by(|a, b| a.partial_cmp(b).unwrap()); leg_len = ls[n / 2];
+    }
+    let contacts = v["contacts"].as_array().map(|a| a.iter().filter_map(|c| Some((c["effector"].as_str()?.to_string(), c["start"].as_u64()? as usize, c["end"].as_u64()? as usize))).collect()).unwrap_or_default();
+    if g.is_empty() { return Err("reference has no usable points or rotations".into()); }
+    Ok(RefData { fps, n, g, foot_dir, hips, hip_joint_z, leg_len, contacts, notes })
+}
+
+struct LayerC { data: std::rc::Rc<RefData>, t0: f64, t1: f64, from: f64, speed: f64, gain: f64, scale: f64 }
+
 #[derive(Clone)]
 enum Goal { Pin, Reach { anchor: Option<usize>, off: DVec3 } }
 #[derive(Clone)]
 struct Interval { t0: f64, t1: f64, goal: Goal, blend: f64 }
-struct Effector { name: String, upper: usize, lower: usize, end: usize, foot: bool, intervals: Vec<Interval> }
+enum EffKind { TwoBone { upper: usize, lower: usize, end: usize, foot: bool }, Chain { bones: Vec<usize>, ground: bool } }
+struct Effector { name: String, kind: EffKind, intervals: Vec<Interval> }
+
+/// FABRIK on a chain of joints. `pts` are the FK joint positions, root first, with the point to
+/// place (tip, or the last bone's base) as the final entry. Starts from the FK pose every frame,
+/// so the answer moves smoothly with the target and returns to the authored shape when the target
+/// is where FK already put it. Returns the world rotation to apply on top of each bone's FK
+/// orientation, and the distance left to the target.
+fn fabrik(orig: &[DVec3], target: DVec3) -> (Vec<DQuat>, f64) {
+    let n = orig.len() - 1;
+    let lens: Vec<f64> = (0..n).map(|i| (orig[i + 1] - orig[i]).length()).collect();
+    let total: f64 = lens.iter().sum();
+    let mut p = orig.to_vec();
+    let root = orig[0];
+    let dist = (target - root).length();
+    if dist >= total * 0.9999 {
+        let d = (target - root).normalize_or_zero();
+        for i in 0..n { p[i + 1] = p[i] + d * lens[i]; }
+    } else {
+        for round in 0..3 {
+            for _ in 0..40 {
+                p[n] = target;
+                for i in (0..n).rev() { p[i] = p[i + 1] + (p[i] - p[i + 1]).normalize_or_zero() * lens[i]; }
+                p[0] = root;
+                for i in 0..n { p[i + 1] = p[i] + (p[i + 1] - p[i]).normalize_or_zero() * lens[i]; }
+                if (p[n] - target).length() < 1e-6 { break; }
+            }
+            if (p[n] - target).length() < 1e-4 { break; }
+            // a perfectly straight chain cannot fold: nudge the inner joints forward and retry
+            for i in 1..n { p[i] += DVec3::new(0.0, -0.02 * total * (round + 1) as f64, 0.0); }
+        }
+    }
+    let m = (0..n).map(|i| {
+        let (a, b) = ((orig[i + 1] - orig[i]).normalize_or_zero(), (p[i + 1] - p[i]).normalize_or_zero());
+        if a.length() < 0.5 || b.length() < 0.5 { DQuat::IDENTITY } else { DQuat::from_rotation_arc(a, b) }
+    }).collect();
+    (m, (p[n] - target).length())
+}
 
 pub struct Frame {
     pub w: Vec<DQuat>,      // world delta per rig bone
@@ -301,7 +460,7 @@ fn yaw_only(q: DQuat) -> DQuat { let t = DQuat::from_xyzw(0.0, 0.0, q.z, q.w); i
 impl Solver {
     pub fn fk(&self, wd: &[DQuat], root_off: DVec3) -> (Vec<DQuat>, Vec<DVec3>) {
         let n = self.rig.bones.len();
-        let hips = self.canon.get("hips").map(|&d| self.driven[d].bone);
+        let hips = self.root_bone;
         let mut w = vec![DQuat::IDENTITY; n];
         let mut heads = vec![DVec3::ZERO; n];
         for i in 0..n {
@@ -336,6 +495,9 @@ impl Solver {
         struct PendingAt { t: f64, vals: BTreeMap<ChanId, f64>, full: bool, ease: String, overshoot: f64, settle: f64, only: Option<BTreeSet<usize>> }
         let mut ats: Vec<PendingAt> = vec![];
         let mut effs: Vec<Effector> = vec![];
+        let mut refs: BTreeMap<String, std::rc::Rc<RefData>> = BTreeMap::new();
+        let mut layers: Vec<LayerC> = vec![];
+        let mut pending_contacts: Vec<(String, f64, f64)> = vec![];
         let mut contacts = vec![];
         let mut markers = vec![];
         let frame_of = |t: f64| ((t * fps).round().max(0.0) as usize).min(nframes - 1);
@@ -359,23 +521,32 @@ impl Solver {
                     ats.push(PendingAt { t, vals, full, ease: ease.clone(), overshoot: *overshoot, settle: settle.map_or(0.3, |s| s.secs(fps)).max(0.02), only });
                 }
                 Stmt::Contact { eff, t0, t1 } | Stmt::Reach { eff, t0, t1, .. } => {
-                    let (base, sfx) = eff.split_at(eff.len().saturating_sub(2));
-                    let chain = match base { "foot" => Some(("upper_leg", "lower_leg", true)), "hand" => Some(("upper_arm", "lower_arm", false)), _ => None };
-                    let Some((u, l, foot)) = chain.filter(|_| sfx == ".L" || sfx == ".R") else { return Err(ctx(format!("effector '{eff}' must be one of foot.L foot.R hand.L hand.R"))) };
-                    let get = |n: &str| self.canon.get(&format!("{n}{sfx}")).copied();
-                    let (Some(upper), Some(lower), Some(end)) = (get(u), get(l), get(base)) else { warnings.push(format!("#{}: {eff} chain is not fully mapped on this rig; ignored", si + 1)); continue };
+                    let kind = if let Some(cn) = eff.strip_prefix("chain:") {
+                        let Some(bones) = self.chains.get(cn) else { warnings.push(format!("#{}: chain '{cn}' is not on this rig; ignored", si + 1)); continue };
+                        let last = self.driven[*bones.last().unwrap()].bone;
+                        let ground = self.rig.bones[last].tail.z.min(self.rig.bones[last].head.z) - self.rig.ground_z < 0.06 * self.rig.height;
+                        EffKind::Chain { bones: bones.clone(), ground }
+                    } else {
+                        let (base, sfx) = eff.split_at(eff.len().saturating_sub(2));
+                        let chain = match base { "foot" => Some(("upper_leg", "lower_leg", true)), "hand" => Some(("upper_arm", "lower_arm", false)), _ => None };
+                        let Some((u, l, foot)) = chain.filter(|_| sfx == ".L" || sfx == ".R") else { return Err(ctx(format!("effector '{eff}' must be foot.L foot.R hand.L hand.R or chain:NAME"))) };
+                        let get = |n: &str| self.canon.get(&format!("{n}{sfx}")).copied();
+                        let (Some(upper), Some(lower), Some(end)) = (get(u), get(l), get(base)) else { warnings.push(format!("#{}: {eff} is not mapped on this rig; ignored", si + 1)); continue };
+                        EffKind::TwoBone { upper, lower, end, foot }
+                    };
+                    let end_bone = match &kind { EffKind::TwoBone { end, .. } => self.driven[*end].bone, EffKind::Chain { bones, .. } => self.driven[*bones.last().unwrap()].bone };
                     let (t0, t1) = (secs(t0).max(0.0), secs(t1).min(total));
                     if t1 <= t0 { return Err(ctx("time range is empty".into())); }
                     let iv = match st {
                         Stmt::Reach { anchor, off, blend, .. } => {
-                            let a = match anchor { None => None, Some(a) => match self.canon.get(a) { Some(&d) => Some(self.driven[d].bone), None => return Err(ctx(format!("reach anchor '{a}' is not a mapped canonical bone"))) } };
+                            let a = match anchor { None => None, Some(a) => match self.canon.get(a).map(|&d| self.driven[d].bone).or(a.strip_prefix("bone:").and_then(|n| self.rig.find(n))) { Some(b) => Some(b), None => return Err(ctx(format!("reach anchor '{a}' is not a mapped canonical bone or bone:NAME"))) } };
                             let m = |l: &Len| if l.meters { l.v } else { l.v * self.rig.height };
                             // offsets are given as (left, forward, up)
                             Interval { t0, t1, goal: Goal::Reach { anchor: a, off: DVec3::new(m(&off[0]), -m(&off[1]), m(&off[2])) }, blend: blend.map_or(0.15, |b| b.secs(fps)) }
                         }
-                        _ => { contacts.push(ContactOut { effector: eff.clone(), bone: self.rig.bones[self.driven[end].bone].name.clone(), start: frame_of(t0), end: frame_of(t1) }); Interval { t0, t1, goal: Goal::Pin, blend: 0.1 } }
+                        _ => { contacts.push(ContactOut { effector: eff.clone(), bone: self.rig.bones[end_bone].name.clone(), start: frame_of(t0), end: frame_of(t1) }); Interval { t0, t1, goal: Goal::Pin, blend: 0.1 } }
                     };
-                    match effs.iter_mut().find(|e| e.name == *eff) { Some(e) => e.intervals.push(iv), None => effs.push(Effector { name: eff.clone(), upper, lower, end, foot, intervals: vec![iv] }) }
+                    match effs.iter_mut().find(|e| e.name == *eff) { Some(e) => e.intervals.push(iv), None => effs.push(Effector { name: eff.clone(), kind, intervals: vec![iv] }) }
                 }
                 Stmt::Lag { sels, t, step } => {
                     let mut set: Vec<usize> = vec![];
@@ -417,7 +588,43 @@ impl Solver {
                     } else { return Err(ctx(format!("'{sel}' has no value '{dof}'"))); } }
                 }
                 Stmt::Mark { t, name } => markers.push((frame_of(secs(t)), name.clone())),
+                Stmt::Ref { name, path } => {
+                    let d = load_ref(&self.ref_dir.join(path)).map_err(ctx)?;
+                    for n in &d.notes { warnings.push(format!("ref {name}: {n}")); }
+                    refs.insert(name.clone(), std::rc::Rc::new(d));
+                }
+                Stmt::Layer { name, t0, t1, from, speed, gain, contacts: use_contacts } => {
+                    let d = refs.get(name).cloned().ok_or(ctx(format!("unknown reference '{name}' (declare it with: ref {name} from \"file.json\")")))?;
+                    let (t0, t1) = (secs(t0).max(0.0), secs(t1).min(total));
+                    if t1 <= t0 { return Err(ctx("time range is empty".into())); }
+                    let rig_leg = match (self.canon.get("upper_leg.L"), self.canon.get("lower_leg.L"), self.canon.get("foot.L")) {
+                        (Some(&a), Some(&b), Some(&c)) => { let h = |d: usize| self.rig.bones[self.driven[d].bone].head; (h(b) - h(a)).length() + (h(c) - h(b)).length() }
+                        _ => 0.0,
+                    };
+                    let scale = if d.leg_len > 1e-6 && rig_leg > 1e-6 { rig_leg / d.leg_len } else { warnings.push(format!("#{}: cannot scale the reference root motion to this rig (no leg lengths); root motion ignored", si + 1)); 0.0 };
+                    let from = from.secs(d.fps);
+                    if *use_contacts {
+                        for (eff, a, b) in &d.contacts {
+                            let (ca, cb) = (t0 + (*a as f64 / d.fps - from) / speed, t0 + (*b as f64 / d.fps - from) / speed);
+                            let (ca, cb) = (ca.max(t0), cb.min(t1));
+                            if cb - ca < 1.5 / fps { continue; }
+                            pending_contacts.push((eff.clone(), ca, cb));
+                        }
+                        if d.contacts.is_empty() { warnings.push(format!("#{}: reference '{name}' carries no contacts", si + 1)); }
+                    }
+                    layers.push(LayerC { data: d, t0, t1, from, speed: *speed, gain: *gain, scale });
+                }
             }
+        }
+        for (eff, ca, cb) in pending_contacts {
+            let (base, sfx) = eff.split_at(eff.len().saturating_sub(2));
+            let chain = match base { "foot" => Some(("upper_leg", "lower_leg", true)), "hand" => Some(("upper_arm", "lower_arm", false)), _ => None };
+            let Some((u, l, foot)) = chain else { continue };
+            let get = |n: &str| self.canon.get(&format!("{n}{sfx}")).copied();
+            let (Some(upper), Some(lower), Some(end)) = (get(u), get(l), get(base)) else { continue };
+            contacts.push(ContactOut { effector: eff.clone(), bone: self.rig.bones[self.driven[end].bone].name.clone(), start: frame_of(ca), end: frame_of(cb) });
+            let iv = Interval { t0: ca, t1: cb, goal: Goal::Pin, blend: 0.07 };
+            match effs.iter_mut().find(|e| e.name == eff) { Some(e) => e.intervals.push(iv), None => effs.push(Effector { name: eff.clone(), kind: EffKind::TwoBone { upper, lower, end, foot }, intervals: vec![iv] }) }
         }
         // keys: full poses key every touched channel
         let mut touched: BTreeSet<ChanId> = chans.keys().copied().collect();
@@ -447,26 +654,74 @@ impl Solver {
         let mut wfk_all: Vec<Vec<DQuat>> = Vec::with_capacity(nframes);
         let mut fk_all: Vec<(Vec<DQuat>, Vec<DVec3>)> = Vec::with_capacity(nframes);
         let mut roots = Vec::with_capacity(nframes);
+        // base-pose local rotations, so authored values act as offsets on top of a reference layer
+        let dloc = |d: usize, get: &dyn Fn(usize) -> f64| -> DQuat {
+            let mut q = DQuat::IDENTITY;
+            for (k, (_, axis)) in self.driven[d].axes.iter().enumerate() { let v = get(k); if v != 0.0 { q = q * DQuat::from_axis_angle(*axis, v.to_radians()); } }
+            q
+        };
+        let dbase: Vec<DQuat> = (0..nd).map(|d| dloc(d, &|k| basev(&(d, k)))).collect();
+        let mut gbase = vec![DQuat::IDENTITY; nd];
+        for d in 0..nd { gbase[d] = (self.driven[d].parent.map_or(DQuat::IDENTITY, |p| gbase[p]) * dbase[d]).normalize(); }
+        let layer_bone: Vec<Option<String>> = self.driven.iter().map(|d| if d.kind == Kind::Chain { None } else { Some(d.label.clone()) }).collect();
         for f in 0..nframes {
+            let t = f as f64 / fps;
             let mut g = vec![DQuat::IDENTITY; nd];
             let mut w = vec![DQuat::IDENTITY; nd];
+            let mut root = DVec3::new(val(ROOT, 0, f), -val(ROOT, 1, f), val(ROOT, 2, f));
+            // active reference layer, its blend weight and its (fractional) frame
+            let active = layers.iter().find(|l| t >= l.t0 - 1e-9 && t <= l.t1 + 1e-9).map(|l| {
+                let mut wg: f64 = 1.0;
+                if l.t0 > 1e-6 { wg = wg.min((t - l.t0) / 0.15); }
+                if l.t1 < total - 1e-6 { wg = wg.min((l.t1 - t) / 0.15); }
+                let x = wg.clamp(0.0, 1.0);
+                let rf = (((t - l.t0) * l.speed + l.from) * l.data.fps).clamp(0.0, (l.data.n - 1) as f64);
+                (l, x * x * (3.0 - 2.0 * x), rf.floor() as usize, rf.fract())
+            });
             for d in 0..nd {
                 let dr = &self.driven[d];
-                let mut q = dr.parent.map_or(DQuat::IDENTITY, |p| g[p]);
-                for (k, (_, axis)) in dr.axes.iter().enumerate() {
-                    let v = val(d, k, f);
-                    if v != 0.0 { q = q * DQuat::from_axis_angle(*axis, v.to_radians()); }
+                let dl = dloc(d, &|k| val(d, k, f));
+                let mut q = dr.parent.map_or(DQuat::IDENTITY, |p| g[p]) * dl;
+                if let (Some((l, wg, i0, fr)), Some(label)) = (&active, &layer_bone[d]) {
+                    let i1 = (*i0 + 1).min(l.data.n - 1);
+                    let gr = match l.data.g.get(label) {
+                        Some(s) => Some(s[*i0].slerp(s[i1], *fr)),
+                        None => l.data.foot_dir.get(label).map(|s| {
+                            let dir = s[*i0].lerp(s[i1], *fr).normalize_or_zero();
+                            let rest = (dr.n * self.rig.dir(dr.bone)).normalize_or_zero();
+                            if dir.length() < 0.5 || rest.length() < 0.5 { gbase[d] } else { DQuat::from_rotation_arc(rest, dir) }
+                        }),
+                    };
+                    if let Some(gr) = gr {
+                        let gr = if (l.gain - 1.0).abs() > 1e-9 { gbase[d].slerp(gr, l.gain) } else { gr };
+                        q = q.slerp(gr * (dbase[d].inverse() * dl), *wg);
+                    }
                 }
                 g[d] = q.normalize();
                 w[d] = (g[d] * dr.n).normalize();
             }
-            let root = DVec3::new(val(ROOT, 0, f), -val(ROOT, 1, f), val(ROOT, 2, f));
+            if let Some((l, wg, i0, fr)) = &active {
+                if l.scale > 0.0 {
+                    let i1 = (*i0 + 1).min(l.data.n - 1);
+                    let start = ((l.from * l.data.fps).round() as usize).min(l.data.n - 1);
+                    let h = l.data.hips[*i0].lerp(l.data.hips[i1], *fr);
+                    // height is matched at the hip joints, scaled by leg length, so a rig whose hips
+                    // bone sits elsewhere in the pelvis still plants its feet
+                    let rest_h = match (self.canon.get("upper_leg.L"), self.canon.get("upper_leg.R")) {
+                        (Some(&a), Some(&b)) => (self.rig.bones[self.driven[a].bone].head.z + self.rig.bones[self.driven[b].bone].head.z) * 0.5 - self.rig.ground_z,
+                        _ => self.root_bone.map_or(0.0, |b| self.rig.bones[b].head.z - self.rig.ground_z),
+                    };
+                    let hz = l.data.hip_joint_z[*i0] + (l.data.hip_joint_z[i1] - l.data.hip_joint_z[*i0]) * *fr;
+                    let off = DVec3::new((h.x - l.data.hips[start].x) * l.scale, (h.y - l.data.hips[start].y) * l.scale, hz * l.scale - rest_h);
+                    root += off * *wg;
+                }
+            }
             fk_all.push(self.fk(&w, root));
             wfk_all.push(w);
             roots.push(root);
         }
         // IK pass
-        let hips_rest = self.canon.get("hips").map_or(DVec3::ZERO, |&d| self.rig.bones[self.driven[d].bone].head);
+        let hips_rest = self.root_bone.map_or(DVec3::ZERO, |b| self.rig.bones[b].head);
         let origin = DVec3::new(hips_rest.x, hips_rest.y, self.rig.ground_z);
         let mut frames = Vec::with_capacity(nframes);
         for f in 0..nframes {
@@ -477,7 +732,6 @@ impl Solver {
             let mut ik = vec![];
             for e in &effs {
                 let Some(iv) = e.intervals.iter().find(|iv| t >= iv.t0 - 1e-9 && t <= iv.t1 + 1e-9) else { continue };
-                let (ub, lb, eb) = (self.driven[e.upper].bone, self.driven[e.lower].bone, self.driven[e.end].bone);
                 let mut wgt: f64 = 1.0;
                 if iv.blend > 1e-6 {
                     if iv.t0 > 1e-6 { wgt = wgt.min((t - iv.t0) / iv.blend); }
@@ -485,23 +739,57 @@ impl Solver {
                 }
                 let wgt = { let x = wgt.clamp(0.0, 1.0); x * x * (3.0 - 2.0 * x) };
                 let f0 = frame_of(iv.t0);
-                let (target, orient) = match &iv.goal {
-                    Goal::Pin => {
-                        let mut p = fk_all[f0].1[eb];
-                        let mut o = wfk_all[f0][e.end];
-                        if e.foot { p.z = self.rig.bones[eb].head.z; o = yaw_only(o); }
-                        (p, o)
+                match &e.kind {
+                    EffKind::TwoBone { upper, lower, end, foot } => {
+                        let (ub, lb, eb) = (self.driven[*upper].bone, self.driven[*lower].bone, self.driven[*end].bone);
+                        let (target, orient) = match &iv.goal {
+                            Goal::Pin => {
+                                let mut p = fk_all[f0].1[eb];
+                                let mut o = wfk_all[f0][*end];
+                                if *foot { p.z = self.rig.bones[eb].head.z; o = yaw_only(o); }
+                                (p, o)
+                            }
+                            Goal::Reach { anchor, off } => (anchor.map_or(origin, |a| heads[a]) + *off, wfk[*end]),
+                        };
+                        let target = heads[eb].lerp(target, wgt);
+                        let hint = if *foot { self.canon.get("hips").map_or(DQuat::IDENTITY, |&h| wfk[h]) * DVec3::new(0.0, -1.0, 0.0) }
+                            else { DVec3::new(0.0, 1.0, -0.4).normalize() };
+                        let (a, b, resid) = two_bone(heads[ub], heads[lb], heads[eb], target, hint);
+                        over[*upper] = Some((a * wfk[*upper]).normalize());
+                        over[*lower] = Some((b * a * wfk[*lower]).normalize());
+                        over[*end] = Some(wfk[*end].slerp(orient, wgt));
+                        ik.push((e.name.clone(), wgt, resid * wgt));
                     }
-                    Goal::Reach { anchor, off } => (anchor.map_or(origin, |a| heads[a]) + *off, wfk[e.end]),
-                };
-                let target = heads[eb].lerp(target, wgt);
-                let hint = if e.foot { self.canon.get("hips").map_or(DQuat::IDENTITY, |&h| wfk[h]) * DVec3::new(0.0, -1.0, 0.0) }
-                    else { DVec3::new(0.0, 1.0, -0.4).normalize() };
-                let (a, b, resid) = two_bone(heads[ub], heads[lb], heads[eb], target, hint);
-                over[e.upper] = Some((a * wfk[e.upper]).normalize());
-                over[e.lower] = Some((b * a * wfk[e.lower]).normalize());
-                over[e.end] = Some(wfk[e.end].slerp(orient, wgt));
-                ik.push((e.name.clone(), wgt, resid * wgt));
+                    EffKind::Chain { bones, ground } => {
+                        // The last bone (paw, wing tip, tail tip) keeps its orientation; the bones above it
+                        // solve for where its base has to be. Short chains solve for the tip directly.
+                        let lb = self.driven[*bones.last().unwrap()].bone;
+                        let span = self.rig.bones[lb].tail - self.rig.bones[lb].head;
+                        let keep_end = bones.len() >= 3;
+                        let tip_of = |fi: usize| fk_all[fi].1[lb] + fk_all[fi].0[lb] * span;
+                        let end_orient = match &iv.goal { Goal::Pin => wfk_all[f0][*bones.last().unwrap()], _ => wfk[*bones.last().unwrap()] };
+                        let target = match &iv.goal {
+                            Goal::Pin => { let mut p = tip_of(f0); if *ground { p.z = self.rig.bones[lb].tail.z; } p }
+                            Goal::Reach { anchor, off } => anchor.map_or(origin, |a| heads[a]) + *off,
+                        };
+                        let (resid, m) = if keep_end {
+                            let goal_head = target - end_orient * span;
+                            let goal_head = heads[lb].lerp(goal_head, wgt);
+                            let hs: Vec<DVec3> = bones.iter().map(|&d| heads[self.driven[d].bone]).collect();
+                            let (m, r) = fabrik(&hs, goal_head);
+                            over[*bones.last().unwrap()] = Some(wfk[*bones.last().unwrap()].slerp(end_orient, wgt));
+                            (r, m)
+                        } else {
+                            let tip = tip_of(f);
+                            let mut hs: Vec<DVec3> = bones.iter().map(|&d| heads[self.driven[d].bone]).collect();
+                            hs.push(tip);
+                            let (m, r) = fabrik(&hs, tip.lerp(target, wgt));
+                            (r, m)
+                        };
+                        for (i, q) in m.iter().enumerate() { over[bones[i]] = Some((*q * wfk[bones[i]]).normalize()); }
+                        ik.push((e.name.clone(), wgt, if resid > 1e-4 { resid * wgt } else { 0.0 }));
+                    }
+                }
             }
             let mut w = vec![DQuat::IDENTITY; nd];
             let mut corr = vec![DQuat::IDENTITY; nd];
@@ -520,9 +808,26 @@ impl Solver {
         Ok(Compiled { name: name.clone(), fps, frames, chans: series, contacts, markers, warnings })
     }
 
+    /// Write the compiled motion's joint positions as a jm.ref/1 file. Used to move a motion from
+    /// one rig to another and to test the reference import.
+    pub fn export_ref(&self, c: &Compiled) -> serde_json::Value {
+        let mut pts = serde_json::Map::new();
+        let arr = |f: &dyn Fn(&Frame) -> DVec3| -> serde_json::Value { c.frames.iter().map(|fr| { let p = f(fr); serde_json::json!([p.x, p.y, p.z - self.rig.ground_z]) }).collect() };
+        for (name, &d) in &self.canon {
+            let b = self.driven[d].bone;
+            if matches!(self.driven[d].kind, Kind::Thumb(_) | Kind::Finger(..) | Kind::Eye | Kind::Jaw) { continue; }
+            pts.insert(name.clone(), arr(&|fr| fr.heads[b]));
+            if name == "head" { pts.insert("head_top".into(), arr(&|fr| self.tail(fr, b))); }
+            if let Some(sfx) = name.strip_prefix("foot") { let tb = self.canon.get(&format!("toes{sfx}")).map(|&t| self.driven[t].bone); pts.insert(format!("toe_tip{sfx}"), arr(&|fr| match tb { Some(t) => fr.heads[t], None => self.tail(fr, b) })); }
+        }
+        serde_json::json!({"format": "jm.ref/1", "name": c.name, "fps": c.fps, "frame_count": c.frames.len(), "space": "jm", "points": pts,
+            "contacts": c.contacts.iter().map(|k| serde_json::json!({"effector": k.effector, "start": k.start, "end": k.end})).collect::<Vec<_>>(),
+            "source": {"kind": "jm", "notes": format!("exported from clip {} on rig {}", c.name, self.rig.name)}})
+    }
+
     pub fn export(&self, c: &Compiled) -> serde_json::Value {
         let r6 = |x: f64| (x * 1e6).round() / 1e6;
-        let hips = self.canon.get("hips").map(|&d| self.driven[d].bone);
+        let hips = self.root_bone;
         let mut tracks = vec![];
         for d in &self.driven {
             let b = &self.rig.bones[d.bone];
@@ -551,9 +856,13 @@ impl Solver {
         let n = c.frames.len();
         let vf: Vec<usize> = { let mut v = vec![0, n / 3, n * 2 / 3, n - 1]; v.dedup(); v };
         let mut heads = serde_json::Map::new();
-        for cn in ["hips", "head", "hand.L", "hand.R", "foot.L", "foot.R"] {
-            if let Some(&d) = self.canon.get(cn) {
-                let b = self.driven[d].bone;
+        let mut vb: Vec<usize> = ["hips", "head", "hand.L", "hand.R", "foot.L", "foot.R"].iter().filter_map(|cn| self.canon.get(*cn).map(|&d| self.driven[d].bone)).collect();
+        vb.extend(self.root_bone);
+        vb.extend(c.contacts.iter().filter_map(|k| self.rig.find(&k.bone)));
+        for ch in self.chains.values().take(12) { vb.push(self.driven[*ch.last().unwrap()].bone); }
+        vb.sort(); vb.dedup();
+        for b in vb {
+            {
                 heads.insert(self.rig.bones[b].name.clone(), vf.iter().map(|&f| { let p = c.frames[f].heads[b]; serde_json::json!([r6(p.x), r6(p.y), r6(p.z)]) }).collect());
             }
         }

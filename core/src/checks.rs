@@ -62,14 +62,29 @@ pub fn analyse(s: &Solver, c: &Compiled, prev: Option<&Compiled>, op: &str) -> V
 
     // foot slide: drift while continuously grounded
     let mut slide = vec![];
-    for cn in ["foot.L", "foot.R"] {
-        let Some(b) = bone(cn) else { continue };
+    let mut ground_effs: Vec<(String, usize)> = ["foot.L", "foot.R"].iter().filter_map(|cn| bone(cn).map(|b| (cn.to_string(), b))).collect();
+    for k in &c.contacts { if k.effector.starts_with("chain:") { if let Some(b) = s.rig.find(&k.bone) { if !ground_effs.iter().any(|g| g.1 == b) { ground_effs.push((k.effector.clone(), b)); } } } }
+    for (cn, b) in &ground_effs {
+        let (cn, b) = (cn.as_str(), *b);
         let (mut anchor, mut best, mut bf): (Option<DVec3>, f64, usize) = (None, 0.0, 0);
-        for f in 0..n {
-            if grounded(f, b) {
-                let p = c.frames[f].heads[b];
-                match anchor { None => anchor = Some(p), Some(a) => { let d = (p - a).truncate().length(); if d > best { best = d; bf = f; } } }
-            } else { anchor = None; }
+        let declared: Vec<(usize, usize)> = c.contacts.iter().filter(|k| k.effector == cn).map(|k| (k.start, k.end)).collect();
+        if !declared.is_empty() {
+            // declared contacts: drift inside each interval, skipping the blend frames at its edges
+            let edge = (0.12 * c.fps).ceil() as usize;
+            for (a, z) in declared {
+                let (a, z) = (if a == 0 { 0 } else { a + edge }, if z + 1 >= n { n - 1 } else { z.saturating_sub(edge) });
+                if z <= a { continue; }
+                let p0 = c.frames[a].heads[b];
+                for f in a..=z { let d = (c.frames[f].heads[b] - p0).truncate().length(); if d > best { best = d; bf = f; } }
+            }
+        } else {
+            // no declared contact: drift while the foot stays on the floor
+            for f in 0..n {
+                if grounded(f, b) {
+                    let p = c.frames[f].heads[b];
+                    match anchor { None => anchor = Some(p), Some(a) => { let d = (p - a).truncate().length(); if d > best { best = d; bf = f; } } }
+                } else { anchor = None; }
+            }
         }
         slide.push(json!({"effector": cn, "max": r3(best), "frame": bf}));
     }
@@ -266,6 +281,10 @@ pub fn look(s: &Solver, c: &Compiled, f: usize) -> String {
     let mut out = format!("frame {f} ({:.2}s) positions as (left fwd up) metres, rig height {:.2}\n", f as f64 / c.fps, s.rig.height);
     for cn in ["hips", "head", "upper_arm.L", "lower_arm.L", "hand.L", "upper_arm.R", "lower_arm.R", "hand.R", "lower_leg.L", "foot.L", "lower_leg.R", "foot.R"] {
         if let Some(&d) = s.canon.get(cn) { let p = fr.heads[s.driven[d].bone]; out += &format!("{cn} ({:.2} {:.2} {:.2})\n", p.x, -p.y, p.z - s.rig.ground_z); }
+    }
+    if s.canon.is_empty() {
+        if let Some(b) = s.root_bone { let p = fr.heads[b]; out += &format!("root {} ({:.2} {:.2} {:.2})\n", s.rig.bones[b].name, p.x, -p.y, p.z - s.rig.ground_z); }
+        for (name, ch) in s.chains.iter().take(24) { let b = s.driven[*ch.last().unwrap()].bone; let p = s.tail(fr, b); out += &format!("chain:{name} tip ({:.2} {:.2} {:.2})\n", p.x, -p.y, p.z - s.rig.ground_z); }
     }
     if let Some(&d) = s.canon.get("head") { let b = s.driven[d].bone; let fwd = fr.w[b] * DVec3::new(0.0, -1.0, 0.0); out += &format!("head faces (left {:.2} fwd {:.2} up {:.2})\n", fwd.x, -fwd.y, fwd.z); }
     let mut vals: Vec<String> = vec![];

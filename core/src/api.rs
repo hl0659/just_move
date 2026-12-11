@@ -27,7 +27,9 @@ fn load_profile(p: &Path) -> Result<Profile, String> { serde_json::from_str(&rd(
 
 fn solver(dir: &Path) -> Result<Solver, String> {
     if !dir.join("rig.json").exists() { return Err(format!("no session at {} (create one with 'new')", dir.display())); }
-    Solver::new(load_rig(&dir.join("rig.json"))?, &load_profile(&dir.join("profile.json"))?)
+    let mut sv = Solver::new(load_rig(&dir.join("rig.json"))?, &load_profile(&dir.join("profile.json"))?)?;
+    sv.ref_dir = std::env::current_dir().unwrap_or_default();
+    Ok(sv)
 }
 fn lines(dir: &Path) -> Vec<String> { fs::read_to_string(dir.join("script.jm")).unwrap_or_default().lines().filter(|l| !l.trim().is_empty()).map(|l| l.to_string()).collect() }
 
@@ -167,10 +169,12 @@ pub fn call(tool: &str, a: &Value) -> Result<String, String> {
         "compile" => {
             let rig = load_rig(Path::new(s(a, "rig")?))?;
             let profile = match a["profile"].as_str() { Some(p) => load_profile(Path::new(p))?, None => rig::auto_map(&rig) };
-            let sv = Solver::new(rig, &profile)?;
+            let mut sv = Solver::new(rig, &profile)?;
+            sv.ref_dir = Path::new(s(a, "script")?).parent().map(|p| p.to_path_buf()).unwrap_or_default();
             let stmts: Vec<Stmt> = lang::parse(&rd(Path::new(s(a, "script")?))?)?.into_iter().map(|p| p.0).collect();
             let c = sv.compile(&stmts)?;
             if let Some(out) = a["out"].as_str() { wr(Path::new(out), &sv.export(&c).to_string())?; }
+            if let Some(out) = a["ref_out"].as_str() { wr(Path::new(out), &sv.export_ref(&c).to_string())?; }
             if let Some(out) = a["svg"].as_str() { wr(Path::new(out), &crate::svg::sheet(&sv, &c, &parse_times(a, &c)?))?; }
             let r = checks::analyse(&sv, &c, None, "compile");
             Ok(if as_json { r.to_string() } else { checks::text(&r) })
