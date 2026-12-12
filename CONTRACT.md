@@ -1,4 +1,4 @@
-# Just Move contract (v1.3)
+# Just Move contract (v1.5)
 
 Owner: the Rust core thread. Siblings (Blender bridge, video-to-motion) build against this file as it
 stands on `main`. Any change is announced in the **Changelog** at the bottom, never made silently.
@@ -295,6 +295,11 @@ reach hand.L 1.0s..1.4s to head+(0.1 -0.1 0.0)
 contact chain:fore.L 0s..3s rest
 step foot.L 1s..1.3s by (0.15 0)
 at 1s { chain:tail bend 40; bone:"jaw lower" bend -30 }
+limb fore tuck 0.6s..0.9s
+move 0.5s..0.7s by (0 0.2 0.1) ease in
+phase flight 0.6s..1.0s
+balance 0s..2s
+leap 0.7s dist 1.6 rise 0.3
 ```
 
 ## 9. Per-op report `jm.report/1`
@@ -314,7 +319,9 @@ JSON fields: `ok`, `op`, `error`, `clip {name, frames, fps, seconds}`,
 `delta {bones, frame_range, max_rot_deg {value, bone, frame}, max_pos_m {...}}`,
 `checks {foot_slide_m [{effector, max, frame}], penetration_m {max, point, frame},
 contact_gaps [{effector, max_m, frame}], crouch [{effector, min_pct, frame}], joint_limits [{bone, dof, value, limit, frame}],
-max_ang_vel {deg_s, bone, frame}, com_margin_m {min, frame}, self_hits [{a, b, depth_m, frame}]}`,
+max_ang_vel {deg_s, bone, frame}, com_margin_m {min, frame, phase?}, self_hits [{a, b, depth_m, frame}],
+flow {stall {speed, frame, around}?, flights [{from, to, fall_m_s2, speed_min, speed_max, ballistic}], jolt {dv_m_s, frame}?},
+flung [{limb, from, to}], phases [{name, from, to, rise_m?, note?}]}`,
 `warnings [text]`.
 
 A failed op changes nothing and returns `ok: false` with a one-line error naming the token.
@@ -367,3 +374,8 @@ that `jm render` needs no Blender.
   `render.views` takes `facing`; bridge method `render.video` (MP4 of a frame range) and core `host_video`;
   core `video` (MP4 from the core renderer, no Blender);
   `step ... peak SHARE` (section 8); report `checks.crouch` (section 9).
+- v1.5 (2026-12-11), additive: section 8 statements `limb`, `move`, `phase`, `balance` and recipes
+  `leap`, `pounce`, `shakeoff`; core commands `limbs` and `expand`. Section 9: `com_margin_m` is now
+  given for creatures too (capsule estimate) and carries `phase` when the low point is in a launch,
+  flight, contact or strike phase; new `checks.flow`, `checks.flung`, `checks.phases`; creature limb
+  joints appear in `joint_limits` with dof `fold(solved)` or `backward(solved)`.

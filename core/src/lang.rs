@@ -30,7 +30,30 @@ pub enum Stmt {
     Physics { mass: f64, stiff: f64, loose: f64, helper: f64 },
     Ref { name: String, path: String },
     Layer { name: String, t0: Time, t1: Time, from: Time, speed: f64, gain: f64, contacts: bool },
+    Limb { sels: Vec<String>, state: String, t0: Time, t1: Time, opts: LimbOpts },
+    Move { t0: Time, t1: Time, by: [Len; 3], ease: String },
+    Phase { name: String, t0: Time, t1: Time, g: f64 },
+    Balance { t0: Time, t1: Time, margin: Len },
+    /// leap, pounce, shakeoff: expanded into ordinary statements before compiling (see recipes.rs)
+    Recipe { kind: String, t0: Time, t1: Option<Time>, opts: Vec<(String, String)> },
 }
+
+/// Options of a `limb` statement; None means "the preset's value".
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct LimbOpts {
+    pub fold: Option<f64>,
+    pub aim: Option<[f64; 3]>,
+    pub curl: Option<bool>,
+    pub tin: Option<Time>,
+    pub tout: Option<Time>,
+    pub drive: Option<String>,
+    pub alt: Option<String>,
+    pub alt_aim: Option<[f64; 3]>,
+    pub freq: Option<f64>,
+    pub ease: Option<String>,
+    pub rest: bool,
+}
+
 
 #[derive(Clone, Debug, PartialEq)]
 enum Tok { W(String), LB, RB, LP, RP, Sep }
@@ -83,6 +106,14 @@ impl P {
         let w = self.word("a time range like 0.5s..1.2s")?;
         let (a, b) = w.split_once("..").ok_or(format!("expected a time range like 0.5s..1.2s, found '{w}'"))?;
         Ok((parse_time(a)?, parse_time(b)?))
+    }
+    fn triple(&mut self, what: &str) -> Result<[f64; 3], String> {
+        if self.peek() != Some(&Tok::LP) { return Err(format!("{what} needs (OUT FWD UP)")); }
+        self.i += 1;
+        let v = [self.num(what)?, self.num(what)?, self.num(what)?];
+        if self.peek() != Some(&Tok::RP) { return Err(format!("expected ')' after 3 numbers for {what}")); }
+        self.i += 1;
+        Ok(v)
     }
     fn skip_seps(&mut self) { while self.peek() == Some(&Tok::Sep) { self.i += 1; } }
     fn sels(&mut self) -> Result<Vec<String>, String> { Ok(self.word("a selector")?.split(',').filter(|s| !s.is_empty()).map(|s| s.to_string()).collect()) }
@@ -250,7 +281,69 @@ impl P {
                 Stmt::Physics { mass, stiff, loose, helper }
             }
             "mark" => { let t = self.time()?; Stmt::Mark { t, name: self.word("marker name")? } }
-            other => return Err(format!("unknown statement '{other}' (clip pose at contact step reach lag spring shake osc wave mark ref layer)")),
+            "limb" => {
+                let sels = self.sels()?;
+                let state = self.word("a limb state")?;
+                if crate::limbs::preset(&state).is_none() { return Err(format!("unknown limb state '{state}' ({})", crate::limbs::PRESETS.join(" "))); }
+                let (t0, t1) = self.range()?;
+                let mut o = LimbOpts::default();
+                while let Some(k) = self.peek_word().map(|s| s.to_string()) {
+                    self.i += 1;
+                    match k.as_str() {
+                        "fold" => { let f = self.num("fold")?; if !(0.05..=1.0).contains(&f) { return Err(format!("fold is a share of the limb's length, 0.05 to 1 (got {f})")); } o.fold = Some(f); }
+                        "aim" => o.aim = Some(self.triple("aim")?),
+                        "curl" => o.curl = Some(true),
+                        "keep" => o.curl = Some(false),
+                        "in" => o.tin = Some(self.time()?),
+                        "out" => o.tout = Some(self.time()?),
+                        "drive" => { let d = self.word("drive")?; if !["active", "braced", "limp"].contains(&d.as_str()) { return Err(format!("drive is active, braced or limp (got '{d}')")); } o.drive = Some(d); }
+                        "alt" => { if self.peek() == Some(&Tok::LP) { o.alt_aim = Some(self.triple("alt")?); } else { let a = self.word("alt state")?; if a != "mirror" && crate::limbs::preset(&a).is_none() { return Err(format!("alt takes a limb state, 'mirror' or an aim (OUT FWD UP), not '{a}'")); } o.alt = Some(a); } }
+                        "freq" => { let f = self.num("freq")?; if f <= 0.0 { return Err("freq must be > 0".into()); } o.freq = Some(f); }
+                        "ease" => { let e = self.word("easing")?; if !EASES.contains(&e.as_str()) { return Err(format!("unknown easing '{e}' ({})", EASES.join(" "))); } o.ease = Some(e); }
+                        "rest" => o.rest = true,
+                        _ => return Err(format!("unknown limb option '{k}' (fold, aim, curl, keep, in, out, drive, alt, freq, ease, rest)")),
+                    }
+                }
+                Stmt::Limb { sels, state, t0, t1, opts: o }
+            }
+            "move" => {
+                let (t0, t1) = self.range()?;
+                self.expect_word("by")?;
+                if self.peek() != Some(&Tok::LP) { return Err("move needs 'by (LEFT FWD UP)'".into()); }
+                self.i += 1;
+                let by = [self.len("move left")?, self.len("move forward")?, self.len("move up")?];
+                if self.peek() != Some(&Tok::RP) { return Err("expected ')' after 3 distances (left fwd up)".into()); }
+                self.i += 1;
+                let ease = if self.eat_word("ease") { let e = self.word("easing")?; if !EASES.contains(&e.as_str()) { return Err(format!("unknown easing '{e}' ({})", EASES.join(" "))); } e } else { "inout".into() };
+                Stmt::Move { t0, t1, by, ease }
+            }
+            "balance" => {
+                let (t0, t1) = self.range()?;
+                let margin = if self.eat_word("margin") { self.len("margin")? } else { Len { v: 0.02, meters: false } };
+                Stmt::Balance { t0, t1, margin }
+            }
+            "phase" => {
+                let name = self.word("phase name")?;
+                let (t0, t1) = self.range()?;
+                let g = if self.eat_word("g") { self.num("g")? } else { 9.81 };
+                if g < 0.0 { return Err("g must be >= 0".into()); }
+                Stmt::Phase { name, t0, t1, g }
+            }
+            "leap" | "pounce" | "shakeoff" => {
+                let w = self.word("a time or range")?;
+                let (t0, t1) = if let Some((a, b)) = w.split_once("..") { (parse_time(a)?, Some(parse_time(b)?)) } else { (parse_time(&w)?, None) };
+                if kw == "shakeoff" && t1.is_none() { return Err("shakeoff takes a range, e.g. shakeoff 1s..2s".into()); }
+                let mut opts = vec![];
+                while let Some(k) = self.peek_word().map(|s| s.to_string()) {
+                    self.i += 1;
+                    let allowed: &[&str] = match kw.as_str() { "shakeoff" => &["freq", "amp"], _ => &["dist", "rise", "from", "miss"] };
+                    if !allowed.contains(&k.as_str()) { return Err(format!("unknown {kw} option '{k}' ({})", allowed.join(", "))); }
+                    let v = if k == "miss" { "1".to_string() } else { self.word(&k)? };
+                    opts.push((k, v));
+                }
+                Stmt::Recipe { kind: kw.clone(), t0, t1, opts }
+            }
+            other => return Err(format!("unknown statement '{other}' (clip pose at contact step reach lag spring shake osc wave mark ref layer limb move phase balance leap pounce shakeoff physics)")),
         };
         self.end()?;
         Ok(s)

@@ -4,8 +4,10 @@ mod checks;
 mod compile;
 mod demo;
 mod lang;
+mod limbs;
 mod mcp;
 mod physics;
+mod recipes;
 mod render;
 mod rig;
 mod svg;
@@ -39,7 +41,7 @@ fn main() {
         i += 1;
     }
     let main_arg = match cmd.as_str() { "op" => "text", "set" => "text", "rig_map" | "new" => "rig", "look" => "time", "checkpoint" | "rollback" => "name", "compile" => "script", "demo_rig" => "style", _ => "" };
-    if matches!(cmd.as_str(), "set" | "del") && !pos.is_empty() && !a.contains_key("n") { a.insert("n".into(), json!(pos.remove(0))); }
+    if matches!(cmd.as_str(), "set" | "del" | "expand") && !pos.is_empty() && !a.contains_key("n") { a.insert("n".into(), json!(pos.remove(0))); }
     if !main_arg.is_empty() && !pos.is_empty() && !a.contains_key(main_arg) { a.insert(main_arg.into(), json!(pos.join(" "))); }
     match api::call(cmd, &Value::Object(a)) {
         Ok(t) => println!("{t}"),
