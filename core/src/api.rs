@@ -167,7 +167,7 @@ pub fn call(tool: &str, a: &Value) -> Result<String, String> {
             wr(&dir.join("mesh.json"), &r.to_string())?;
             Ok(format!("mesh stored for this session: {} vertices, {} triangles. {}", m.verts.len(), m.tris.len(), m.note.trim()))
         }
-        "report" | "look" | "export" | "svg" | "host_apply" | "host_render" => {
+        "report" | "look" | "export" | "svg" | "host_apply" | "host_render" | "host_video" => {
             let sv = solver(&dir)?;
             let c = build(&sv, &lines(&dir))?;
             match tool {
@@ -186,11 +186,29 @@ pub fn call(tool: &str, a: &Value) -> Result<String, String> {
                     let err = r["verify_max_error_m"].as_f64();
                     Ok(format!("applied: {r}{}", match err { Some(e) if e > 0.001 => format!("\nWARNING: Blender disagrees with the core by {e:.4} m; the rig description or mapping is off"), None => "\nwarn: bridge did not report verify_max_error_m".into(), _ => String::new() }))
                 }
+                "host_video" => {
+                    // the clip as applied by host_apply: frames start_frame .. start_frame + n - 1
+                    let int = |k: &str| a[k].as_i64().or(a[k].as_str().and_then(|x| x.parse().ok()));
+                    let start = int("start_frame").unwrap_or(1);
+                    let views: Vec<&str> = a["views"].as_str().unwrap_or("three_quarter,side").split(',').map(str::trim).collect();
+                    let mut p = json!({"frame_start": start, "frame_end": start + c.frames.len() as i64 - 1, "views": views,
+                        "size": int("size").unwrap_or(384), "step": int("step").unwrap_or(1), "facing": if sv.turned { "+Y" } else { "-Y" }});
+                    if let Some(out) = a["out"].as_str() {
+                        let out = Path::new(out);
+                        p["out_path"] = json!(if out.is_absolute() { out.to_path_buf() } else { std::env::current_dir().map_err(|e| e.to_string())?.join(out) });
+                    }
+                    if let Some(e) = a["engine"].as_str() { p["engine"] = json!(e); }
+                    if let Some(arm) = a["armature"].as_str() { p["armature"] = json!(arm); }
+                    let r = bridge("render.video", p)?;
+                    Ok(format!("wrote {}: {} frames at {} fps, views {}, {} s{}", r["path"].as_str().unwrap_or("?"), r["frames"], r["fps"], r["views"], r["seconds"],
+                        r["notes"].as_array().map(|n| n.iter().filter_map(|x| x.as_str()).map(|x| format!("\nnote: {x}")).collect::<String>()).unwrap_or_default()))
+                }
                 _ => {
                     let start = a["start_frame"].as_i64().or(a["start_frame"].as_str().and_then(|x| x.parse().ok())).unwrap_or(1);
                     let frames: Vec<i64> = parse_times(a, &c)?.into_iter().map(|f| f as i64 + start).collect();
                     let views: Vec<&str> = a["views"].as_str().unwrap_or("front,side,three_quarter").split(',').collect();
-                    let mut p = json!({"frames": frames, "views": views, "size": a["size"].as_i64().or(a["size"].as_str().and_then(|x| x.parse().ok())).unwrap_or(512)});
+                    let mut p = json!({"frames": frames, "views": views, "size": a["size"].as_i64().or(a["size"].as_str().and_then(|x| x.parse().ok())).unwrap_or(512),
+                        "facing": if sv.turned { "+Y" } else { "-Y" }});
                     if let Some(arm) = a["armature"].as_str() { p["armature"] = json!(arm); }
                     Ok(bridge("render.views", p)?.to_string())
                 }
@@ -258,5 +276,6 @@ pub const TOOLS: &[(&str, &str, &[(&str, &str, bool)])] = &[
     ("svg", "Write a stick-figure contact sheet (front and side views) without Blender.", &[("session", "session name", false), ("out", "output .svg path", true), ("times", "comma list like 0s,0.5s,1s", false)]),
     ("export", "Write the clip as jm.clip/1 JSON.", &[("session", "session name", false), ("out", "output path", true)]),
     ("host_apply", "Bake the clip onto the armature in Blender as an action and verify joint positions against the core.", &[("session", "session name", false), ("armature", "armature name", false), ("action", "action name", false), ("start_frame", "scene start frame (default 1)", false)]),
+    ("host_video", "Render an MP4 of the whole applied clip in Blender (run host_apply first): clay shading, one fixed framing, the views side by side. For a person to watch; returns the file path.", &[("session", "session name", false), ("out", "output .mp4 path (default: a temp folder)", false), ("views", "comma list: front,side,top,three_quarter (default three_quarter,side)", false), ("size", "pixels per view (default 384)", false), ("step", "render every Nth frame (default 1)", false), ("engine", "auto, eevee, cycles or workbench", false), ("start_frame", "frame the clip was applied at (default 1)", false), ("armature", "armature name", false)]),
     ("host_render", "Render views of the animated rig in Blender. Returns image paths.", &[("session", "session name", false), ("times", "comma list like 0s,0.5s", false), ("views", "comma list: front,side,top,three_quarter", false), ("size", "pixels", false), ("armature", "armature name", false)]),
 ];

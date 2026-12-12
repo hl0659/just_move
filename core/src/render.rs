@@ -13,7 +13,7 @@ impl Mesh {
         // mesh positions arrive in the host's units, like the rig; the core works in metres
         let u = s.rig.unit;
         let p3 = |x: &serde_json::Value| -> Option<DVec3> { let a = x.as_array()?; Some(DVec3::new(a.first()?.as_f64()?, a.get(1)?.as_f64()?, a.get(2)?.as_f64()?) * u) };
-        let verts: Vec<DVec3> = v["vertices"].as_array().ok_or("mesh has no vertices")?.iter().map(|x| p3(x).ok_or("bad vertex")).collect::<Result<_, _>>()?;
+        let verts: Vec<DVec3> = v["vertices"].as_array().ok_or("mesh has no vertices")?.iter().map(|x| p3(x).map(|p| s.from_file(p)).ok_or("bad vertex")).collect::<Result<_, _>>()?;
         let tris: Vec<[u32; 3]> = v["triangles"].as_array().ok_or("mesh has no triangles")?.iter().map(|x| { let a = x.as_array()?; Some([a.first()?.as_u64()? as u32, a.get(1)?.as_u64()? as u32, a.get(2)?.as_u64()? as u32]) }).collect::<Option<_>>().ok_or("bad triangle")?;
         if tris.iter().flatten().any(|&i| i as usize >= verts.len()) { return Err("mesh triangle index out of range".into()); }
         let names: Vec<Option<usize>> = v["skin"]["bones"].as_array().map(|a| a.iter().map(|n| n.as_str().and_then(|n| s.rig.find(n))).collect()).unwrap_or_default();

@@ -109,6 +109,16 @@ pub fn analyse(s: &Solver, c: &Compiled, prev: Option<&Compiled>, op: &str) -> V
             None => { gap_names.push(name.clone()); gaps.push(json!({"effector": name, "max_m": r3(*resid), "frame": f})); }
         }
     } }
+    // planted legs folded short of standing (a crouch), worst frame per leg, below 90% of rest length
+    let mut crouch: Vec<Value> = vec![];
+    for (f, fr) in c.frames.iter().enumerate() { for (name, share) in &fr.legs {
+        if *share >= 0.9 { continue; }
+        let pct = (share * 1000.0).round() / 10.0;
+        match crouch.iter().position(|x| x["effector"] == name.as_str()) {
+            Some(i) => { if pct < crouch[i]["min_pct"].as_f64().unwrap() { crouch[i] = json!({"effector": name, "min_pct": pct, "frame": f}); } }
+            None => crouch.push(json!({"effector": name, "min_pct": pct, "frame": f})),
+        }
+    } }
     // joint limits on authored channels
     let mut lim: Vec<(f64, Value)> = vec![];
     for (ch, vals) in &c.chans {
@@ -233,6 +243,7 @@ pub fn analyse(s: &Solver, c: &Compiled, prev: Option<&Compiled>, op: &str) -> V
             "foot_slide_m": slide,
             "penetration_m": {"max": r3(pen), "point": pen_pt, "frame": pen_f},
             "contact_gaps": gaps,
+            "crouch": crouch,
             "joint_limits": lim.iter().take(4).map(|x| x.1.clone()).collect::<Vec<_>>(),
             "joint_limit_count": lim_count,
             "max_ang_vel": {"deg_s": vmax.round(), "bone": vb, "frame": vf},
@@ -260,6 +271,8 @@ pub fn text(r: &Value) -> String {
     let pen = if c["penetration_m"]["max"].as_f64().unwrap_or(0.0) > 0.002 { format!("{}m {} @f{}", c["penetration_m"]["max"], c["penetration_m"]["point"].as_str().unwrap_or(""), c["penetration_m"]["frame"]) } else { "0".into() };
     let gaps = c["contact_gaps"].as_array().map(|a| if a.is_empty() { "0".to_string() } else { a.iter().map(|x| format!("{} {}m @f{}", x["effector"].as_str().unwrap_or(""), x["max_m"], x["frame"])).collect::<Vec<_>>().join(", ") }).unwrap_or_default();
     s += &format!("slide: {slide} | pen: {pen} | gaps: {gaps}\n");
+    let crouch = c["crouch"].as_array().map(|a| if a.is_empty() { "none".to_string() } else { a.iter().map(|x| format!("{} {}% @f{}", x["effector"].as_str().unwrap_or(""), x["min_pct"], x["frame"])).collect::<Vec<_>>().join(", ") }).unwrap_or_default();
+    s += &format!("crouch: {crouch} (planted legs shorter than 90% of standing)\n");
     let lims = c["joint_limits"].as_array().cloned().unwrap_or_default();
     let ls = if lims.is_empty() { "0".to_string() } else { format!("{} ({})", c["joint_limit_count"], lims.iter().map(|x| format!("{}.{} {} vs {} @f{}", x["bone"].as_str().unwrap_or(""), x["dof"].as_str().unwrap_or(""), x["value"], x["limit"], x["frame"])).collect::<Vec<_>>().join("; ")) };
     s += &format!("limits: {ls}\n");

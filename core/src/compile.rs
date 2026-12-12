@@ -32,10 +32,15 @@ pub struct Solver {
     pub root_bone: Option<usize>,
     /// Where `ref ... from "file"` paths are resolved.
     pub ref_dir: std::path::PathBuf,
+    /// The rig faces +Y in its file and was turned 180 degrees about Z on load. Anything handed
+    /// back in the file's own space (verify heads, meshes from Blender) is turned with `to_file`.
+    pub turned: bool,
 }
 
 impl Solver {
-    pub fn new(rig: Rig, profile: &Profile) -> Result<Solver, String> {
+    pub fn new(mut rig: Rig, profile: &Profile) -> Result<Solver, String> {
+        let turned = profile.facing.trim().eq_ignore_ascii_case("+Y");
+        if turned { rig.turn_around(); }
         let mut role: Vec<Option<(String, Kind, Side, Option<(usize, usize)>)>> = vec![None; rig.bones.len()];
         let mut warnings = vec![];
         for (c, e) in &profile.map {
@@ -94,8 +99,13 @@ impl Solver {
             }
         }
         let root_bone = profile.root_bone.as_ref().and_then(|n| rig.find(n)).or(canon_ix.get("hips").map(|&d| driven[d].bone));
-        Ok(Solver { rig, driven, of_bone, canon: canon_ix, chains, warnings, root_bone, ref_dir: std::path::PathBuf::from(".") })
+        Ok(Solver { rig, driven, of_bone, canon: canon_ix, chains, warnings, root_bone, ref_dir: std::path::PathBuf::from("."), turned })
     }
+
+    /// A point in the solver's space, in the rig file's space (they differ when the rig was turned).
+    pub fn to_file(&self, p: DVec3) -> DVec3 { if self.turned { DVec3::new(-p.x, -p.y, p.z) } else { p } }
+    /// The other way: a point from the rig file (or Blender) into the solver's space.
+    pub fn from_file(&self, p: DVec3) -> DVec3 { self.to_file(p) }
 
     pub fn dof_index(&self, d: usize, dof: &str) -> Option<usize> {
         if d == ROOT { ROOT_DOFS.iter().position(|x| *x == dof).or(if dof == "drop" { Some(2) } else { None }) }
@@ -116,6 +126,12 @@ impl Solver {
             };
         }
         if let Some(name) = sel.strip_prefix("chain:") {
+            // chain:leg.*[1] = that bone of both sides
+            if let Some((base, idx)) = name.strip_suffix(']').and_then(|n| n.split_once('[')).and_then(|(b, i)| b.strip_suffix(".*").map(|b| (b, i))) {
+                let mut out = vec![];
+                for sfx in [".L", ".R"] { out.extend(self.resolve(&format!("chain:{base}{sfx}[{idx}]"), warn)?.0); }
+                return Ok((out, true));
+            }
             if let Some(base) = name.strip_suffix(".*") {
                 let mut out = vec![];
                 for sfx in [".L", ".R"] { out.extend(self.resolve(&format!("chain:{base}{sfx}"), warn)?.0); }
@@ -376,7 +392,7 @@ pub fn load_ref(path: &std::path::Path) -> Result<RefData, String> {
 struct LayerC { data: std::rc::Rc<RefData>, t0: f64, t1: f64, from: f64, speed: f64, gain: f64, scale: f64 }
 
 #[derive(Clone)]
-enum Goal { Pin { rest: bool }, Step { off: DVec3, lift: f64 }, Reach { anchor: Option<usize>, off: DVec3 } }
+enum Goal { Pin { rest: bool }, Step { off: DVec3, lift: f64, peak: Option<f64> }, Reach { anchor: Option<usize>, off: DVec3 } }
 #[derive(Clone)]
 struct Interval { t0: f64, t1: f64, goal: Goal, blend: f64, p0: DVec3, p1: DVec3, joined_prev: bool, joined_next: bool }
 impl Interval {
@@ -384,7 +400,17 @@ impl Interval {
     /// Where a pinned or stepping effector should be at time t.
     fn at(&self, t: f64) -> DVec3 {
         match &self.goal {
-            Goal::Step { lift, .. } => { let u = ((t - self.t0) / (self.t1 - self.t0)).clamp(0.0, 1.0); let e = u * u * (3.0 - 2.0 * u); self.p0.lerp(self.p1, e) + DVec3::Z * *lift * (std::f64::consts::PI * u).sin() }
+            Goal::Step { lift, peak, .. } => {
+                let u = ((t - self.t0) / (self.t1 - self.t0)).clamp(0.0, 1.0);
+                let e = u * u * (3.0 - 2.0 * u);
+                let h = match peak {
+                    // symmetric arc
+                    None => (std::f64::consts::PI * u).sin(),
+                    // rise easing out to the top at `p`, then fall like a dropped weight (fastest at the floor)
+                    Some(p) => if u <= *p { (std::f64::consts::FRAC_PI_2 * u / p).sin() } else { let v = (u - p) / (1.0 - p); 1.0 - v * v },
+                };
+                self.p0.lerp(self.p1, e) + DVec3::Z * *lift * h
+            }
             _ => self.p0,
         }
     }
@@ -428,11 +454,77 @@ fn fabrik(orig: &[DVec3], target: DVec3) -> (Vec<DQuat>, f64) {
     (m, (p[n] - target).length())
 }
 
+/// Chain IK that keeps the chain's own shape: every joint bends further (or straightens) in its
+/// own plane by the same fraction of the bend it already has in the FK pose, then the whole chain
+/// swings to aim at the target. The answer is a continuous function of the target, so a knee or a
+/// hock can never jump to the opposite fold between frames (FABRIK can, because it restarts from
+/// the FK pose each frame and the fold it lands on depends on how far it has to compress), and no
+/// joint ever bends past straight into the other direction. `orig` are the FK joint positions,
+/// root first, with the point to place as the last entry. Returns `None` for a chain that is
+/// nearly straight in FK (a tail): it has no shape to keep, and FABRIK handles it.
+fn shape_ik(orig: &[DVec3], target: DVec3) -> Option<(Vec<DQuat>, f64)> {
+    let n = orig.len() - 1;
+    if n < 2 { return None; }
+    let segs: Vec<DVec3> = (0..n).map(|i| orig[i + 1] - orig[i]).collect();
+    if segs.iter().any(|v| v.length() < 1e-9) { return None; }
+    // bend at each interior joint j (between segment j-1 and j): axis and angle in the FK pose
+    let mut bends = vec![(DVec3::X, 0.0f64); n];
+    let mut most = 0.0f64;
+    for j in 1..n {
+        let ax = segs[j - 1].cross(segs[j]);
+        let ang = segs[j - 1].angle_between(segs[j]);
+        if ax.length() > 1e-12 && ang > 1e-6 { bends[j] = (ax.normalize(), ang); most = most.max(ang); }
+    }
+    if bends.iter().map(|b| b.1).sum::<f64>() < 2f64.to_radians() { return None; }
+    let root = orig[0];
+    let d = (target - root).length();
+    // s = -1 is straight, 0 is the FK pose; folding stops before any joint passes 165 degrees
+    let s_max = (165f64.to_radians() / most - 1.0).max(0.0);
+    let shape = |s: f64| -> (Vec<DQuat>, DVec3) {
+        let mut c = DQuat::IDENTITY;
+        let mut p = root;
+        let mut rots = Vec::with_capacity(n);
+        for i in 0..n {
+            if i > 0 && bends[i].1 > 0.0 { c = (c * DQuat::from_axis_angle(bends[i].0, bends[i].1 * s)).normalize(); }
+            rots.push(c);
+            p += c * segs[i];
+        }
+        (rots, p)
+    };
+    let err = |s: f64| (shape(s).1 - root).length() - d;
+    // the root of err(s) closest to s = 0, so the chain moves as little as it can from the FK shape
+    let steps = 96;
+    let grid: Vec<f64> = (0..=steps).map(|k| -1.0 + (s_max + 1.0) * k as f64 / steps as f64).collect();
+    let vals: Vec<f64> = grid.iter().map(|&s| err(s)).collect();
+    let mut best: Option<(f64, f64, f64)> = None; // (distance from 0, lo, hi)
+    for k in 0..steps {
+        if vals[k] == 0.0 || vals[k].signum() != vals[k + 1].signum() {
+            let dist = if grid[k] <= 0.0 && grid[k + 1] >= 0.0 { 0.0 } else { grid[k].abs().min(grid[k + 1].abs()) };
+            if best.map_or(true, |b| dist < b.0) { best = Some((dist, grid[k], grid[k + 1])); }
+        }
+    }
+    let s = match best {
+        Some((_, mut lo, mut hi)) => {
+            let flo = err(lo);
+            for _ in 0..60 { let mid = 0.5 * (lo + hi); if (err(mid) > 0.0) == (flo > 0.0) { lo = mid } else { hi = mid } }
+            0.5 * (lo + hi)
+        }
+        // out of reach (or closer than the chain can fold): take the nearest it gets
+        None => grid.iter().zip(&vals).min_by(|a, b| a.1.abs().partial_cmp(&b.1.abs()).unwrap()).map(|x| *x.0).unwrap_or(0.0),
+    };
+    let (rots, end) = shape(s);
+    let (u, v) = ((end - root).normalize_or_zero(), (target - root).normalize_or_zero());
+    let swing = if u.length() < 0.5 || v.length() < 0.5 { DQuat::IDENTITY } else { DQuat::from_rotation_arc(u, v) };
+    let m: Vec<DQuat> = rots.iter().map(|r| (swing * *r).normalize()).collect();
+    Some((m, (root + swing * (end - root) - target).length()))
+}
+
 pub struct Frame {
     pub w: Vec<DQuat>,      // world delta per rig bone
     pub heads: Vec<DVec3>,  // posed head per rig bone
     pub root_off: DVec3,
     pub ik: Vec<(String, f64, f64)>, // effector, weight, unreachable residual (m)
+    pub legs: Vec<(String, f64)>,    // planted leg: hip-to-ankle distance as a share of its rest length
 }
 
 pub struct ContactOut { pub effector: String, pub bone: String, pub start: usize, pub end: usize }
@@ -562,9 +654,9 @@ impl Solver {
                             // offsets are given as (left, forward, up)
                             Interval::new(t0, t1, Goal::Reach { anchor: a, off: DVec3::new(m(&off[0]), -m(&off[1]), m(&off[2])) }, blend.map_or(0.15, |b| b.secs(fps)))
                         }
-                        Stmt::Step { by, lift, .. } => {
+                        Stmt::Step { by, lift, peak, .. } => {
                             let m = |l: &Len| if l.meters { l.v } else { l.v * self.rig.height };
-                            Interval::new(t0, t1, Goal::Step { off: DVec3::new(m(&by[0]), -m(&by[1]), 0.0), lift: m(lift) }, 0.1)
+                            Interval::new(t0, t1, Goal::Step { off: DVec3::new(m(&by[0]), -m(&by[1]), 0.0), lift: m(lift), peak: *peak }, 0.1)
                         }
                         Stmt::Contact { rest, .. } => { contacts.push(ContactOut { effector: eff.clone(), bone: self.rig.bones[end_bone].name.clone(), start: frame_of(t0), end: frame_of(t1) }); Interval::new(t0, t1, Goal::Pin { rest: *rest }, 0.1) }
                         _ => unreachable!(),
@@ -778,6 +870,7 @@ impl Solver {
             let heads = &fk_all[f].1;
             let mut over: Vec<Option<DQuat>> = vec![None; nd];
             let mut ik = vec![];
+            let mut legs = vec![];
             for e in &effs {
                 let Some(iv) = e.intervals.iter().rev().find(|iv| t >= iv.t0 - 1e-9 && t <= iv.t1 + 1e-9) else { continue };
                 let mut wgt: f64 = 1.0;
@@ -801,6 +894,10 @@ impl Solver {
                         let hint = if *foot { self.canon.get("hips").map_or(DQuat::IDENTITY, |&h| wfk[h]) * DVec3::new(0.0, -1.0, 0.0) }
                             else { DVec3::new(0.0, 1.0, -0.4).normalize() };
                         let (a, b, resid) = two_bone(heads[ub], heads[lb], heads[eb], target, hint);
+                        if *foot && matches!(iv.goal, Goal::Pin { .. }) {
+                            let rest = (self.rig.bones[eb].head - self.rig.bones[ub].head).length();
+                            if rest > 1e-6 { legs.push((e.name.clone(), ((target - heads[ub]).length() / rest).min(1.0))); }
+                        }
                         over[*upper] = Some((a * wfk[*upper]).normalize());
                         over[*lower] = Some((b * a * wfk[*lower]).normalize());
                         over[*end] = Some(wfk[*end].slerp(orient, wgt));
@@ -813,7 +910,12 @@ impl Solver {
                         let span = self.rig.bones[lb].tail - self.rig.bones[lb].head;
                         let keep_end = bones.len() >= 3;
                         let tip_of = |fi: usize| fk_all[fi].1[lb] + fk_all[fi].0[lb] * span;
-                        let end_orient = match &iv.goal { Goal::Pin { .. } | Goal::Step { .. } => wfk_all[f0][*bones.last().unwrap()], _ => wfk[*bones.last().unwrap()] };
+                        // a planted paw is kept flat (only its heading follows the pose), as feet are; keeping its
+                        // mid-air pitch drove the wrist under the floor on landing
+                        let end_orient = match &iv.goal {
+                            Goal::Pin { .. } | Goal::Step { .. } => { let o = wfk_all[f0][*bones.last().unwrap()]; if *ground { yaw_only(o) } else { o } }
+                            _ => wfk[*bones.last().unwrap()],
+                        };
                         let target = match &iv.goal {
                             Goal::Pin { .. } | Goal::Step { .. } => { let _ = ground; iv.at(t) }
                             Goal::Reach { anchor, off } => anchor.map_or(origin, |a| heads[a]) + *off,
@@ -822,14 +924,19 @@ impl Solver {
                             let goal_head = target - end_orient * span;
                             let goal_head = heads[lb].lerp(goal_head, wgt);
                             let hs: Vec<DVec3> = bones.iter().map(|&d| heads[self.driven[d].bone]).collect();
-                            let (m, r) = fabrik(&hs, goal_head);
+                            let (m, r) = shape_ik(&hs, goal_head).unwrap_or_else(|| fabrik(&hs, goal_head));
+                            if *ground && matches!(iv.goal, Goal::Pin { .. }) {
+                                let rest = (self.rig.bones[lb].head - self.rig.bones[self.driven[bones[0]].bone].head).length();
+                                if rest > 1e-6 { legs.push((e.name.clone(), ((goal_head - hs[0]).length() / rest).min(1.0))); }
+                            }
                             over[*bones.last().unwrap()] = Some(wfk[*bones.last().unwrap()].slerp(end_orient, wgt));
                             (r, m)
                         } else {
                             let tip = tip_of(f);
                             let mut hs: Vec<DVec3> = bones.iter().map(|&d| heads[self.driven[d].bone]).collect();
                             hs.push(tip);
-                            let (m, r) = fabrik(&hs, tip.lerp(target, wgt));
+                            let goal = tip.lerp(target, wgt);
+                            let (m, r) = shape_ik(&hs, goal).unwrap_or_else(|| fabrik(&hs, goal));
                             (r, m)
                         };
                         for (i, q) in m.iter().enumerate() { over[bones[i]] = Some((*q * wfk[bones[i]]).normalize()); }
@@ -847,7 +954,7 @@ impl Solver {
                 }
             }
             let (wr, hr) = self.fk(&w, roots[f]);
-            frames.push(Frame { w: wr, heads: hr, root_off: roots[f], ik });
+            frames.push(Frame { w: wr, heads: hr, root_off: roots[f], ik, legs });
         }
         let mut seen = BTreeSet::new();
         warnings.retain(|w| seen.insert(w.clone()));
@@ -910,7 +1017,7 @@ impl Solver {
         vb.sort(); vb.dedup();
         for b in vb {
             {
-                heads.insert(self.rig.bones[b].name.clone(), vf.iter().map(|&f| { let p = c.frames[f].heads[b] / self.rig.unit; serde_json::json!([r6(p.x), r6(p.y), r6(p.z)]) }).collect());
+                heads.insert(self.rig.bones[b].name.clone(), vf.iter().map(|&f| { let p = self.to_file(c.frames[f].heads[b]) / self.rig.unit; serde_json::json!([r6(p.x), r6(p.y), r6(p.z)]) }).collect());
             }
         }
         serde_json::json!({
