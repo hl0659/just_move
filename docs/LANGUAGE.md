@@ -12,12 +12,14 @@ Command line form: `jm COMMAND -s SESSION [main argument] [--option value]`, for
 
 1. `host_rig` (Blender) or `new rig.json` starts a session and prints the mapping: whether the
    rig is a **humanoid** (canonical bone names work) or a **creature** (everything is chains), which
-   chains exist, and the root bone. Read it. Low-confidence lines deserve a look.
+   chains exist, the root bone, and the **limbs** the tool found (legs, fore or hind, arms, tails, free
+   limbs such as wings) with which way each joint folds. Read it. Low-confidence lines deserve a look.
+   `limbs` prints the limb list again with every limb state.
 2. `op "clip NAME fps 30 len 3s base stand"` first, then contacts, poses and keys, one `op` at a time.
 3. Read each report. Fix what it flags with `set N "..."`, `del N` or `undo`.
 4. `look 0.9s` (or `look 0.5s,0.9s,1.3s`) gives joint positions, solved knee and elbow flex, body
-   lean and which pins are active, as numbers. `show` prints the numbered script, which is itself a
-   valid script file.
+   lean and which pins are active, as numbers. `show` prints the numbered script; with the `#N `
+   numbers removed it is a valid script file.
    **Look at it:** `render` draws a shaded contact sheet with no Blender in about 0.2 s: one column
    per time, one row per view, labelled with frame and time, left side blue and right side red on
    the mannequin. `render --times 0s,0.6s,1.1s --views front,side,three_quarter --size 256 --out x.png`
@@ -30,7 +32,14 @@ Command line form: `jm COMMAND -s SESSION [main argument] [--option value]`, for
 
 How to build a motion that reads well: block the big poses first (anticipation, the action, the
 settle), get the timing right with `ease`, then add `overshoot`, `lag`, `spring` and `shake`. Pin
-feet with `contact` before moving the root, or they will slide.
+feet with `contact` (or `limb ... plant`) before moving the root, or they will slide.
+
+Let the tool do the anatomy. Say what a limb does with `limb` (tuck, reach, plant, push...) rather
+than bending its joints one by one: the tool knows which way each joint folds on this rig. Move the
+body with `move` and mark a jump's airborne part with `phase flight`, so it flies on a true arc instead
+of easing to a stop at your keys. For whole actions there are recipes (`leap`, `pounce`, `shakeoff`);
+`expand N` shows the statements a recipe stands for, and you can paste them in and edit them, or
+build your own verb the same way.
 
 ## Grammar
 
@@ -53,6 +62,17 @@ mark      = "mark" TIME NAME
 ref       = "ref" NAME "from" PATH
 layer     = "layer" NAME RANGE ["from" TIME] ["speed" NUM] ["gain" NUM] ["contacts"]
 physics   = "physics" ["mass" KG] ["stiff" HZ] ["loose" HZ] ["helper" 0..1]
+limb      = "limb" LIMBS STATE RANGE ["fold" 0..1] ["aim" "(" OUT FWD UP ")"] ["curl" | "keep"] ["in" TIME]
+            ["out" TIME] ["drive" ("active" | "braced" | "limp")] ["alt" (STATE | "mirror" | "(" OUT FWD UP ")")]
+            ["freq" HZ] ["ease" EASE] ["rest"]
+move      = "move" RANGE "by" "(" LEFT FWD UP ")" ["ease" EASE]
+phase     = "phase" NAME RANGE ["g" M_PER_S2]
+balance   = "balance" RANGE ["margin" LENGTH]
+leap      = "leap" TIME ["dist" LENGTH] ["rise" LENGTH] ["from" TIME]          TIME = take-off
+pounce    = "pounce" TIME ["dist" LENGTH] ["rise" LENGTH] ["from" TIME] ["miss"]
+shakeoff  = "shakeoff" RANGE ["freq" HZ] ["amp" DEG]
+LIMBS     = limb names or groups, comma separated: legs fore hind arms tail free limbs (each with
+            optional .L / .R), foot.L hand.R chain:NAME chain:NAME.*
 
 TIME      = NUM "s" | NUM "f"            0.5s, 12f
 RANGE     = TIME ".." TIME               0.9s..2.1s
@@ -117,7 +137,8 @@ Chain bones take their axes from the direction the bone points at rest:
   it to the character's left.
 - `twist` always turns the bone about its own length.
 
-Folding a leg chain: each bone's `bend` is measured from its parent, and "forward" is the character's
+Folding a leg chain by hand (you rarely need to: `limb ... tuck` and the other limb states know the
+fold directions, and `limbs` lists them): each bone's `bend` is measured from its parent, and "forward" is the character's
 front, so a joint that folds the other way takes the opposite sign. On a dog or wolf foreleg tucked up
 under the chest in a leap, the upper arm swings back, the forearm folds forward and up, and the paw
 curls back: `chain:fore.*[1] bend -35; chain:fore.*[2] bend 110; chain:fore.*[3] bend -120` on a
@@ -198,7 +219,100 @@ script. Every op re-simulates, about 5 s on a 3.6 s clip, so add it once the key
 Read the `physics:` report line: rise and landing time versus your keys, how far from the keyed spot it
 landed, how hard the helper pushed, and how far the body lagged behind your poses. While a paw is
 planted a helper force on the root still follows your root keys (it stands in for balance control), so
-standing and pushing off are only partly physical. See SHORTCUTS.md, physics section.
+standing and pushing off are only partly physical.
+
+## Limbs
+
+The tool finds the limbs itself. A chain whose tip reaches the floor is a **leg**; legs whose root is
+ahead of the others are **fore**, the rest **hind**. A centre chain trailing behind the body is a
+**tail**; other side chains are **free** limbs (wings, arms of a creature). On a humanoid the legs are
+`foot.L/R` and the arms `hand.L/R`. Which way each joint folds is found from the rig: on a creature
+from the zigzag the legs have in their rest pose (a leg folds like a Z, each joint the other way from
+the next), on a humanoid from its joint ranges. `limbs` shows the result; "guessed" means the rig
+gave no clue.
+
+**limb** puts limbs in a state for a time range: `limb fore tuck 0.8s..1.0s`. A state is a few
+parameters, and the named states are presets of them:
+
+- **contact**: none, planted (pinned on the floor, like `contact`), gripping (held where the pose puts
+  it) or sliding (touching the floor but carried along by the body).
+- **drive**: active (follows your poses), braced (no lag, spring or shake: stiff) or limp (slack: put
+  through a loose spring so it swings and settles).
+- **fold**: how bent, as the distance from the limb's root to its tip over its straight length (0.3
+  tightly folded, 1 straight). The tool spreads the fold over the joints, each the right way.
+- **aim**: where the limb points, `(OUT FWD UP)` from its root to its tip, in the body's frame. OUT is
+  away from the midline (left for a centre limb), added to how far the limb splays at rest.
+- **timing**: `in` (default 0.12s, at most half the range) to move into the state from `t0`, `out`
+  (0.15s) to let go after `t1`. A state that starts where the last one on the same limb ends hands
+  over to it directly. `alt` swings between this state and another one (or its mirror) at `freq`.
+
+| State | Contact | Drive | Fold | Aim (out fwd up) | Meaning |
+| --- | --- | --- | --- | --- | --- |
+| plant | planted | active | - | - | standing on it, bearing weight |
+| support | planted | braced | - | - | propping, held stiff |
+| push | planted | active | 0.97 | (0 -0.7 -1) | driving off: leaves the floor straight and behind |
+| grip | gripping | active | - | - | holding on where the pose puts it |
+| hang | gripping | limp | - | - | hanging from it, slack |
+| drag | sliding | limp | - | - | scraping along the floor with the body |
+| tuck | none | active | 0.5 | (0 -0.25 -1) | folded up under the body (a leap's forelegs) |
+| curl | none | active | 0.3 | (0 0.3 -1) | folded tight |
+| stow | none | active | 0.3 | (0 -1 0) | folded flat along the body (a wing at rest) |
+| reach | none | active | 0.92 | (0 1 -0.7) | unfolded forward and down, ready to land or grab |
+| strike | none | braced | 1 | (0 1 -0.2) | thrown straight out, `ease snap` |
+| swing | none | active | 0.75 | (0 0.25 -1) | bent, passing under the body (a step in the air) |
+| trail | none | active | 0.9 | (0 -1 -0.8) | left behind after pushing off |
+| brace | none | braced | 0.85 | (0 0.5 -1) | set under the body for an impact |
+| relax | none | limp | 0.85 | (0 0.05 -1) | hanging loosely |
+| dangle | none | limp | 0.97 | (0 0 -1) | hanging straight down, slack |
+| limp | none | limp | - | - | slack, shape unchanged |
+| flail | none | limp | 0.8 | (0.3 0.6 -0.6), alternates | thrashing |
+| dig | none | active | 0.9 | (0 1 -0.8), alternates with curl | pawing at the ground |
+| whip | none | active | 0.95 | (0.7 -1 0.1), alternates with its mirror | a lashing tail |
+| flap | none | active | 0.95 | (1 0 0.6), alternates with (1 0 -0.5) | a beating wing |
+| glide | none | braced | 1 | (1 0 0) | a wing spread out |
+| free | none | active | - | - | nothing preset: give `fold` and `aim` |
+
+Any parameter can be changed in the statement: `limb foot.L free 0.8s..1.4s fold 0.6 aim (0 0.6 -1)`
+lifts a humanoid's knee up in front; `limb hind push 0.5s..0.7s` and `limb fore plant 1.1s..3s` need no
+`contact` statements of their own. `rest` on a planted state pins at the rest-pose spot. A state
+overrides your poses on that limb's joints while it lasts; your poses still move the rest of the body.
+
+**Guards** that run on their own and say so under `warn:` (you do not need to do anything, but read
+them): a creature leg's middle joints are kept from going straight or backward and from folding past
+their range ("joint guard"); a leg that is not pinned but whose tip went under the floor is lifted back
+to it ("floor guard"); a foot blending into or out of a plant never passes through the floor.
+
+## Body motion, phases and recipes
+
+**move** shifts the whole body by an offset over a range (`move 0.5s..0.7s by (0 0.2 0.1) ease in`).
+Moves add up and add to the `root` values of your poses, so full poses do not cancel them.
+
+**phase** names a part of the action: anticipate, launch, flight, contact, recover, or any name. Phases
+appear as markers and in the report. `phase flight T0..T1` is special: between take-off and landing
+the body's centre of mass follows a ballistic arc (gravity `g`, default 9.81) from where it is at T0 to
+where it is at T1, whatever your keys and moves say in between, and limbs swinging in the air do not
+drag it off the arc. Put the take-off and landing where your moves put the body; the height of the arc
+comes from gravity and the time in the air (0.4s in the air rises about 0.2m).
+
+**balance** moves the body sideways and fore-aft (never up or down) over a range so its weight stays
+`margin` (default 0.02 of height) inside what it stands on, for example while one foot is lifted. The
+report's `warn:` line says how far it moved the body.
+
+**Recipes** are verbs written with the statements above. Each is a starting point, not a black box:
+
+- `leap 0.8s dist 1.6 rise 0.3` (TIME is take-off; dist and rise in heights or `m`): crouch, launch
+  with the hind legs pushing and the forelegs leaving first, a ballistic flight with forelegs tucked and
+  reaching just before touchdown, hind legs trailing, tucking and bracing, landing forelegs first, and
+  an absorb and recover. The flight time comes from the rise; take-off and landing speeds match the
+  flight, so the body does not stop at any key. On a biped it is a jump with the legs.
+- `pounce 0.9s` is a lower, longer leap with a stalking crouch and the forelegs striking; add `miss`
+  and the forelegs skid on past the landing instead of catching.
+- `shakeoff 2s..2.8s freq 4.5 amp 30` is a wet-dog shake: a twist that runs from the head back along
+  the body, legs planted and braced.
+
+Recipes plant the legs from `from` (default 0s) at their rest spots, so start the clip standing.
+They do not pose the head, neck, spine or tail: add your own poses for those. `expand N` prints a
+recipe as statements; to build a new verb, write the same kind of statements yourself.
 
 **ref / layer** bring in reference motion (`jm.ref/1`, for example from the video tool) for the
 bones it covers; your own values then act as offsets on top of it. `gain 1.3` exaggerates it,
@@ -227,14 +341,23 @@ warn: none
 - **crouch**: planted legs whose hip-to-ankle distance falls below 90% of standing, at the worst
   frame. 80% is a clear crouch. Lowering `root` folds every planted leg, so a creature whose hips
   drop while its shoulders stay up crouches only at the back: check this line matches the intent.
-- **limits**: joint values outside a normal human range (humanoid bones only). A warning, not a ban.
+- **limits**: joint values outside a normal human range (humanoid bones), and creature limb joints
+  folded past their range or bent backward (`fold(solved)`, `backward(solved)`). A warning, not a ban.
 - **vel**: fastest joint. Above roughly 1500 deg/s is a snap or a pop; check that frame.
 - **com**: distance from the centre of mass to the edge of the feet's support area, at the worst
   frame. Negative means the character would topple there, which is expected mid-step when one foot
-  is in the air. Humanoid only; creature rigs print `n/a`.
+  is in the air, and during a launch or landing (the line says so). On creatures it is an estimate
+  from the bones' lengths.
 - **hits**: body parts passing through each other, from a capsule estimate (humanoid only).
+- **flow**: how the body (its centre of mass) moves. `stall` is a dip in speed in the middle of a move
+  (keys easing to a stop: the classic robotic look); `air fA-B` is a stretch with no leg on the floor,
+  with how fast it falls (gravity is -9.8 m/s^2) and how its speed changes (a real flight keeps it);
+  `jolt` is a sudden change of speed away from take-off and landing. "smooth" means none of these.
+- **flung**: a limb held straight out while it touches nothing and no limb state says it should (a
+  leg flung forward in a leap). Tuck it, swing it or say `reach`.
+- **phases**: the phases, the flight's rise, and an anticipation that moves the same way as the action.
 - **physics**: only with `physics`: see above.
-- **warn**: things that were skipped, such as a bone this rig does not have.
+- **warn**: things that were skipped, such as a bone this rig does not have, and the guards.
 
 A failed op starts with `ERR`, names the problem, and changes nothing.
 

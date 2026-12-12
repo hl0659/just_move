@@ -33,8 +33,11 @@ def _weights(mesh_ob, bone_sets):
 
 
 def measure(arm, frames=None, groups=None, pairs=None, floor_z=0.0, contact_eps=0.01,
-            max_depth=0.12):
+            max_depth=0.12, unit_m=None):
+    """All distances in and out are metres. A centimetre rig (unit 0.01) has its geometry
+    converted, so the 1 cm contact tolerance stays 1 cm instead of becoming 0.01 cm."""
     sc = bpy.context.scene
+    unit = float(unit_m) if unit_m else rigmod.metres_per_unit(arm)
     if not frames:
         frames = list(range(sc.frame_start, sc.frame_end + 1))
     frames = [int(f) for f in frames]
@@ -74,7 +77,7 @@ def measure(arm, frames=None, groups=None, pairs=None, floor_z=0.0, contact_eps=
             co = np.empty(n * 3, dtype=np.float64)
             me.vertices.foreach_get("co", co)
             mw = np.array(eo.matrix_world)
-            co = co.reshape(n, 3) @ mw[:3, :3].T + mw[:3, 3]
+            co = (co.reshape(n, 3) @ mw[:3, :3].T + mw[:3, 3]) * unit
             same = n == len(m.data.vertices)
             if pairs:
                 me.calc_loop_triangles()
@@ -167,7 +170,7 @@ def measure(arm, frames=None, groups=None, pairs=None, floor_z=0.0, contact_eps=
     bm = min(body_min)
     return {
         "frames": [frames[0], frames[-1]], "frames_measured": len(frames),
-        "floor_z": floor_z, "contact_eps_m": contact_eps,
+        "floor_z": floor_z, "contact_eps_m": contact_eps, "unit_m": unit,
         "body": {"min_height_m": round(bm, 4), "floor_penetration_m": round(max(0.0, -bm), 4),
                  "frame": frames[body_min.index(bm)]},
         "groups": res_groups,

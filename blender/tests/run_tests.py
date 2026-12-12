@@ -177,6 +177,40 @@ def test_measure():
           f"a hand moved into the chest is detected (deepest {best['max_depth_m']} m, {best['verts']} hand vertices inside)")
 
 
+def test_centimetre_rig():
+    """A rig whose scene units are centimetres (Unreal/FBX style, ~180 units tall) must still be
+    measured and verified in metres: the 1 cm contact tolerance stays 1 cm."""
+    print("== centimetre rig", flush=True)
+    arm = rigs.load("xbot")
+    ob = bpy.data.objects[arm]
+    ob.scale = ob.scale * 100.0
+    bpy.context.view_layer.update()
+    rig = call("rig.describe", armature=arm)
+    hz = [b["head"][2] for b in rig["bones"]]
+    check(max(hz) - min(hz) > 100, f"test rig is in centimetres ({max(hz) - min(hz):.0f} units tall)")
+    check("unit_m" not in rig, "scene states no unit, so the core is left to guess")
+    hips = "mixamorig:Hips"
+    hb = next(b for b in rig["bones"] if b["name"] == hips)
+    import numpy as np
+    down_local = (np.array(hb["rest"]).T @ np.array([0, 0, -1.0])).tolist()
+    feet = {"foot.L": ["mixamorig:LeftFoot", "mixamorig:LeftToeBase"]}
+    def clip_for(depth_units):
+        loc = [[down_local[k] * depth_units for k in range(3)] for f in range(2)]
+        head = [hb["head"][0] + 1.0, hb["head"][1], hb["head"][2] - depth_units]  # 1 unit (1 cm) off in x on purpose
+        return {"format": "jm.clip/1", "name": "sink", "fps": 24, "frame_count": 2, "unit_m": 0.01,
+                "tracks": [{"bone": hips, "rot": [[1, 0, 0, 0]] * 2, "loc": loc}],
+                "verify": {"frames": [0, 1], "heads": {hips: [head, head]}}}
+    r0 = call("clip.apply", clip=clip_for(0.0), armature=arm, start_frame=1)
+    m0 = call("mesh.measure", armature=arm, frames=[1, 2], groups=feet)
+    r1 = call("clip.apply", clip=clip_for(5.0), armature=arm, start_frame=1)
+    m1 = call("mesh.measure", armature=arm, frames=[1, 2], groups=feet)
+    check(abs(r1["verify_max_error_m"] - 0.01) < 0.001, f"a 1 cm verify error is reported as {r1['verify_max_error_m']} m")
+    check(m1.get("unit_m") == 0.01, f"mesh.measure took the rig as centimetres (unit_m {m1.get('unit_m')})")
+    d = m0["groups"]["foot.L"]["min_height_m"] - m1["groups"]["foot.L"]["min_height_m"]
+    check(abs(d - 0.05) < 0.001, f"sinking the root 5 cm lowers the measured foot by {d * 100:.2f} cm")
+    check(m0["groups"]["foot.L"]["contact_runs"] == [[1, 2]], f"standing foot is in contact (runs {m0['groups']['foot.L']['contact_runs']})")
+
+
 def test_build_and_stick():
     """rig.build round trip, and the stick-figure preview used when no mesh is bound."""
     print("== rig.build + stick preview", flush=True)
@@ -392,6 +426,7 @@ if __name__ == "__main__":
             results.append({"rig": k, "crashed": str(e)})
     if not argv:
         test_measure()
+        test_centimetre_rig()
         test_build_and_stick()
         test_mesh_export()
         test_addon()
