@@ -25,6 +25,11 @@ pub enum Stmt {
     Spring { sels: Vec<String>, f: f64, z: f64 },
     Shake { sels: Vec<String>, dof: String, amp: f64, freq: f64, t0: Time, t1: Time, seed: u64 },
     Osc { sels: Vec<String>, dof: String, amp: f64, freq: f64, phase: f64, t0: Time, t1: Time },
+    /// A timing curve on one joint value, added on top of the keys: rises from 0 to `amp` from `t0`
+    /// over `rise`, and falls back to 0 so it is 0 again at `t1` (falling over `fall`), unless `hold`.
+    Curve { sels: Vec<String>, dof: String, amp: Len, t0: Time, t1: Time, rise: Option<Time>, rise_ease: String, fall: Option<Time>, fall_ease: String, hold: bool },
+    /// Each joint's keys arrive later the further the joint is from the root: `t` per level.
+    Stagger { t: Time },
     Wave { sel: String, dof: String, amp: f64, freq: f64, phase: f64, t0: Time, t1: Time },
     Mark { t: Time, name: String },
     Physics { mass: f64, stiff: f64, loose: f64, helper: f64 },
@@ -221,6 +226,25 @@ impl P {
                 let blend = if self.eat_word("blend") { Some(self.time()?) } else { None };
                 Stmt::Reach { eff, t0, t1, anchor, off, blend }
             }
+            "curve" => {
+                let sels = self.sels()?;
+                let dof = self.word("joint value name")?;
+                let amp = self.len("curve amount")?;
+                let (t0, t1) = self.range()?;
+                let (mut rise, mut rise_ease, mut fall, mut fall_ease, mut hold) = (None, "inout".to_string(), None, "inout".to_string(), false);
+                while let Some(k) = self.peek_word().map(|s| s.to_string()) {
+                    self.i += 1;
+                    let ease_after = |p: &mut P| -> Option<String> { let w = p.peek_word()?.to_string(); if EASES.contains(&w.as_str()) { p.i += 1; Some(w) } else { None } };
+                    match k.as_str() {
+                        "rise" => { rise = Some(self.time()?); if let Some(e) = ease_after(self) { rise_ease = e; } }
+                        "fall" => { fall = Some(self.time()?); if let Some(e) = ease_after(self) { fall_ease = e; } }
+                        "hold" => hold = true,
+                        _ => return Err(format!("unknown curve option '{k}' (rise T [EASE], fall T [EASE], hold)")),
+                    }
+                }
+                Stmt::Curve { sels, dof, amp, t0, t1, rise, rise_ease, fall, fall_ease, hold }
+            }
+            "stagger" => Stmt::Stagger { t: self.time()? },
             "lag" => { let sels = self.sels()?; let t = self.time()?; let step = self.eat_word("step"); Stmt::Lag { sels, t, step } }
             "spring" => {
                 let sels = self.sels()?;
@@ -343,7 +367,7 @@ impl P {
                 }
                 Stmt::Recipe { kind: kw.clone(), t0, t1, opts }
             }
-            other => return Err(format!("unknown statement '{other}' (clip pose at contact step reach lag spring shake osc wave mark ref layer limb move phase balance leap pounce shakeoff physics)")),
+            other => return Err(format!("unknown statement '{other}' (clip pose at contact step reach curve stagger lag spring shake osc wave mark ref layer limb move phase balance leap pounce shakeoff physics)")),
         };
         self.end()?;
         Ok(s)

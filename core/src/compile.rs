@@ -7,6 +7,8 @@ use glam::{DQuat, DVec3};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub const ROOT: usize = usize::MAX;
+/// Default `stagger` (seconds per skeleton level); `stagger 0s` turns it off.
+pub const DEFAULT_STAGGER: f64 = 0.02;
 pub type ChanId = (usize, usize); // (driven index or ROOT, dof index)
 pub const ROOT_DOFS: [&str; 3] = ["x", "fwd", "up"];
 
@@ -225,8 +227,20 @@ fn finger_weight(kind: Kind, dof: &str) -> f64 {
 #[derive(Clone)]
 struct Key { t: f64, v: f64, ease: String, overshoot: f64, settle: f64 }
 
+/// One `curve` on a channel, in seconds: amount, start, end, rise, rise ease, fall, fall ease, hold.
+#[derive(Clone)]
+struct CurveC { amp: f64, t0: f64, t1: f64, rise: f64, rise_ease: String, fall: f64, fall_ease: String, hold: bool }
+impl CurveC {
+    fn at(&self, t: f64) -> f64 {
+        if t <= self.t0 { return 0.0; }
+        let up = ease(&self.rise_ease, (t - self.t0) / self.rise);
+        let down = if self.hold { 0.0 } else { ease(&self.fall_ease, (t - (self.t1 - self.fall)) / self.fall) };
+        self.amp * (up - down)
+    }
+}
+
 #[derive(Default, Clone)]
-struct Chan { keys: Vec<Key>, lag: f64, osc: Vec<(f64, f64, f64, f64, f64)>, shake: Vec<(f64, f64, f64, f64, u64)>, spring: Option<(f64, f64)> }
+struct Chan { keys: Vec<Key>, lag: f64, lag_set: bool, curves: Vec<CurveC>, osc: Vec<(f64, f64, f64, f64, f64)>, shake: Vec<(f64, f64, f64, f64, u64)>, spring: Option<(f64, f64)> }
 
 fn ease(name: &str, u: f64) -> f64 {
     let u = u.clamp(0.0, 1.0);
@@ -277,7 +291,8 @@ impl Chan {
         v + ring
     }
     fn sample(&self, t: f64, base: f64) -> f64 {
-        let mut v = self.keys_at(t - self.lag, base);
+        let mut v = self.keys_at((t - self.lag).max(0.0), base);
+        for c in &self.curves { v += c.at(t); }
         for &(amp, freq, phase, t0, t1) in &self.osc { v += amp * envelope(t, t0, t1) * (std::f64::consts::TAU * freq * (t - t0) + phase.to_radians()).sin(); }
         for &(amp, freq, t0, t1, seed) in &self.shake { v += amp * envelope(t, t0, t1) * noise(t * freq, seed); }
         v
@@ -672,6 +687,7 @@ impl Solver {
         let mut moves: Vec<(f64, f64, DVec3, String)> = vec![];
         let mut phases: Vec<(String, f64, f64, f64)> = vec![];
         let mut balances: Vec<(f64, f64, f64)> = vec![];
+        let mut stagger = DEFAULT_STAGGER;
         for (si, st) in all.iter().skip(1) {
             let si = *si;
             let ctx = |e: String| format!("#{}: {e}", si + 1);
@@ -719,7 +735,7 @@ impl Solver {
                     for &d in &set {
                         let mut depth = 1.0;
                         if *step { let mut p = self.driven[d].parent; while let Some(pp) = p { if set.contains(&pp) { depth += 1.0; } p = self.driven[pp].parent; } }
-                        for k in 0..self.driven[d].axes.len() { chans.entry((d, k)).or_default().lag = secs(t) * depth; }
+                        for k in 0..self.driven[d].axes.len() { let ch = chans.entry((d, k)).or_default(); ch.lag = secs(t) * depth; ch.lag_set = true; }
                     }
                 }
                 Stmt::Spring { sels, f, z } => {
@@ -746,6 +762,31 @@ impl Solver {
                     } } }
                     if !hit { warnings.push(format!("#{}: osc matched no '{dof}' channel", si + 1)); }
                 }
+                Stmt::Curve { sels, dof, amp, t0, t1, rise, rise_ease, fall, fall_ease, hold } => {
+                    let (a, b) = (secs(t0), secs(t1));
+                    if !(b > a) { return Err(ctx("curve needs a time range that moves forward, e.g. 0.4s..1.2s".into())); }
+                    let span = b - a;
+                    let mut r = rise.map(|x| secs(&x));
+                    let mut fl = if *hold { Some(0.0) } else { fall.map(|x| secs(&x)) };
+                    if r.map_or(false, |x| x <= 0.0) || (!*hold && fl.map_or(false, |x| x <= 0.0)) { return Err(ctx("curve rise and fall must be longer than 0".into())); }
+                    match (r, fl) { (None, None) => { r = Some(span / 2.0); fl = Some(span / 2.0); } (None, Some(f)) => r = Some((span - f).max(span * 0.1)), (Some(x), None) => fl = Some((span - x).max(span * 0.1)), _ => {} }
+                    let (mut r, mut fl) = (r.unwrap(), fl.unwrap());
+                    if *hold { r = r.min(span); } else if r + fl > span + 1e-9 {
+                        warnings.push(format!("#{}: curve rise + fall ({:.2}s) is longer than its range ({span:.2}s); both shortened to fit", si + 1, r + fl));
+                        let k = span / (r + fl); r *= k; fl *= k;
+                    }
+                    let mut hit = false;
+                    for s in sels { let (targets, group) = self.resolve(s, &mut warnings).map_err(ctx)?; for (d, wt) in targets { if let Some(k) = self.dof_index(d, dof) {
+                        hit = true;
+                        // a group selector (torso, fingers) shares the amount like a pose assignment does
+                        let v = if d == ROOT { let v = if amp.meters { amp.v } else { amp.v * self.rig.height }; if dof == "drop" { -v } else { v } }
+                            else if amp.meters { return Err(ctx(format!("'{s} {dof}' is an angle in degrees; 'm' is only for root"))); }
+                            else { amp.v * wt * if group { finger_weight(self.driven[d].kind, dof) } else { 1.0 } };
+                        chans.entry((d, k)).or_default().curves.push(CurveC { amp: v, t0: a, t1: b, rise: r, rise_ease: rise_ease.clone(), fall: fl.max(1e-6), fall_ease: fall_ease.clone(), hold: *hold });
+                    } } }
+                    if !hit { return Err(ctx(format!("curve matched no '{dof}' value on {}", sels.join(",")))); }
+                }
+                Stmt::Stagger { t } => { stagger = secs(t); if !(0.0..=0.2).contains(&stagger) { return Err(ctx("stagger is per level of the skeleton, between 0s and 0.2s".into())); } }
                 Stmt::Wave { sel, dof, amp, freq, phase, t0, t1 } => {
                     let (targets, _) = self.resolve(sel, &mut warnings).map_err(ctx)?;
                     for (i, (d, _)) in targets.iter().enumerate() { if let Some(k) = self.dof_index(*d, dof) {
@@ -872,6 +913,15 @@ impl Solver {
             }
         }
         for c in &touched { chans.entry(*c).or_default(); }
+        // stagger: keys reach joints further from the root a little later, so the body does not
+        // start and stop every joint on the same frame. An explicit `lag` on a joint wins.
+        if stagger > 0.0 {
+            for ((d, _), ch) in chans.iter_mut() {
+                if *d == ROOT || ch.lag_set || ch.keys.len() < 2 { continue; }
+                let mut depth = 0.0; let mut p = self.driven[*d].parent; while let Some(pp) = p { depth += 1.0; p = self.driven[pp].parent; }
+                ch.lag = stagger * depth;
+            }
+        }
         let limb_chans = |li: usize| -> Vec<ChanId> { self.limbs[li].bones.iter().flat_map(|&d| (0..self.driven[d].axes.len()).map(move |k| (d, k))).collect() };
         for st in &lstates { for c in limb_chans(st.limb) { chans.entry(c).or_default(); } }
         // sample channels: `series` with lag, osc and shake, `dry` the bare keys (for braced limbs)
