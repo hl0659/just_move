@@ -177,6 +177,40 @@ def test_measure():
           f"a hand moved into the chest is detected (deepest {best['max_depth_m']} m, {best['verts']} hand vertices inside)")
 
 
+def test_centimetre_rig():
+    """A rig whose scene units are centimetres (Unreal/FBX style, ~180 units tall) must still be
+    measured and verified in metres: the 1 cm contact tolerance stays 1 cm."""
+    print("== centimetre rig", flush=True)
+    arm = rigs.load("xbot")
+    ob = bpy.data.objects[arm]
+    ob.scale = ob.scale * 100.0
+    bpy.context.view_layer.update()
+    rig = call("rig.describe", armature=arm)
+    hz = [b["head"][2] for b in rig["bones"]]
+    check(max(hz) - min(hz) > 100, f"test rig is in centimetres ({max(hz) - min(hz):.0f} units tall)")
+    check("unit_m" not in rig, "scene states no unit, so the core is left to guess")
+    hips = "mixamorig:Hips"
+    hb = next(b for b in rig["bones"] if b["name"] == hips)
+    import numpy as np
+    down_local = (np.array(hb["rest"]).T @ np.array([0, 0, -1.0])).tolist()
+    feet = {"foot.L": ["mixamorig:LeftFoot", "mixamorig:LeftToeBase"]}
+    def clip_for(depth_units):
+        loc = [[down_local[k] * depth_units for k in range(3)] for f in range(2)]
+        head = [hb["head"][0] + 1.0, hb["head"][1], hb["head"][2] - depth_units]  # 1 unit (1 cm) off in x on purpose
+        return {"format": "jm.clip/1", "name": "sink", "fps": 24, "frame_count": 2, "unit_m": 0.01,
+                "tracks": [{"bone": hips, "rot": [[1, 0, 0, 0]] * 2, "loc": loc}],
+                "verify": {"frames": [0, 1], "heads": {hips: [head, head]}}}
+    r0 = call("clip.apply", clip=clip_for(0.0), armature=arm, start_frame=1)
+    m0 = call("mesh.measure", armature=arm, frames=[1, 2], groups=feet)
+    r1 = call("clip.apply", clip=clip_for(5.0), armature=arm, start_frame=1)
+    m1 = call("mesh.measure", armature=arm, frames=[1, 2], groups=feet)
+    check(abs(r1["verify_max_error_m"] - 0.01) < 0.001, f"a 1 cm verify error is reported as {r1['verify_max_error_m']} m")
+    check(m1.get("unit_m") == 0.01, f"mesh.measure took the rig as centimetres (unit_m {m1.get('unit_m')})")
+    d = m0["groups"]["foot.L"]["min_height_m"] - m1["groups"]["foot.L"]["min_height_m"]
+    check(abs(d - 0.05) < 0.001, f"sinking the root 5 cm lowers the measured foot by {d * 100:.2f} cm")
+    check(m0["groups"]["foot.L"]["contact_runs"] == [[1, 2]], f"standing foot is in contact (runs {m0['groups']['foot.L']['contact_runs']})")
+
+
 def test_build_and_stick():
     """rig.build round trip, and the stick-figure preview used when no mesh is bound."""
     print("== rig.build + stick preview", flush=True)
@@ -194,6 +228,52 @@ def test_build_and_stick():
     r = call("render.views", armature=b["armature"], frames=[1, 5], views=["front", "side"], size=128, out_dir=os.path.join(OUT, "stick"))
     check(os.path.getsize(r["images"][0]["path"]) > 2000 and r["notes"], "stick-figure preview renders and says it is a stick figure")
     check(not [m for m in bpy.data.meshes if m.name.startswith("JM_preview")], "stick preview left no meshes behind")
+    # a character facing +Y: turn the rig object around; with facing="+Y" its three-quarter view
+    # must show the same silhouette as the unturned rig's plain three-quarter view
+    import numpy as np
+    from justmove_bridge import render as _render
+    def mask(**kw):
+        r = call("render.views", armature=b["armature"], frames=[5], views=["three_quarter"], size=256, samples=64,
+                 out_dir=os.path.join(OUT, "facing"), **kw)
+        px = _render._read_png(r["images"][0]["path"])
+        m = (px[..., 0] - px[..., 2]) > 0.2             # the orange clay, not the grey floor or sky
+        d = m.copy()                                    # grow by 2 px: the stick figure is thin
+        for dy in range(-2, 3):
+            for dx in range(-2, 3):
+                d |= np.roll(np.roll(m, dy, 0), dx, 1)
+        return d
+    def iou(a, c):
+        return float((a & c).sum()) / max(1.0, float((a | c).sum()))
+    plain = mask()
+    ob = bpy.data.objects[b["armature"]]
+    ob.rotation_euler[2] += 3.14159265
+    bpy.context.view_layer.update()
+    turned, wrong = mask(facing="+Y"), mask()
+    ob.rotation_euler[2] -= 3.14159265
+    bpy.context.view_layer.update()
+    same, other = iou(plain, turned), iou(plain, wrong)
+    # Cycles noise on a thin stick figure keeps the overlap of two identical views near 0.84 at 64
+    # samples; turning the wrong way gives under 0.1
+    check(plain.sum() > 200 and same > 0.75 and same > other + 0.5,
+          f"facing=+Y shows a turned-around character from its own front (silhouette overlap {same:.3f}; without it {other:.3f})")
+
+    # MP4 preview of the whole clip
+    vid = os.path.join(OUT, "stick", "preview.mp4")
+    os.makedirs(os.path.dirname(vid), exist_ok=True)
+    with open(vid, "wb") as fh:
+        fh.write(b"stale")
+    v = call("render.video", armature=b["armature"], frame_start=1, frame_end=8, views=["three_quarter", "side"], size=96, out_path=vid)
+    clipm = bpy.data.movieclips.load(v["path"])
+    n, size = clipm.frame_duration, tuple(clipm.size)
+    bpy.data.movieclips.remove(clipm)
+    check(v["frames"] == 8 and n == 8 and size == (196, 96) and os.path.getsize(vid) > 1000,
+          f"render.video writes an MP4 with every frame and both views side by side ({n} frames, {size[0]}x{size[1]}, {v['seconds']} s)")
+    check("JM_video_tmp" not in bpy.data.scenes and "JM_preview_tmp" not in bpy.data.scenes, "render.video left no scenes behind")
+    try:
+        call("render.video", armature=b["armature"], frame_start=5, frame_end=1)
+        check(False, "render.video rejects an empty frame range")
+    except RuntimeError:
+        check(True, "render.video rejects an empty frame range")
 
 
 def test_mesh_export():
@@ -258,8 +338,12 @@ def test_headless():
     import subprocess
     print("== headless server", flush=True)
     srv = socket.socket(); srv.bind(("127.0.0.1", 0)); port = srv.getsockname()[1]; srv.close()
-    proc = subprocess.Popen([sys.executable, os.path.join(os.path.dirname(HERE), "headless.py"), "--port", str(port),
-                             "--open", rigs.fetch("cesium_man")], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+    script = os.path.join(os.path.dirname(HERE), "headless.py")
+    args = ["--port", str(port), "--open", rigs.fetch("cesium_man")]
+    # inside Blender, sys.executable is Blender's bundled python, which has no bpy: start Blender itself
+    cmd = ([bpy.app.binary_path, "-b", "--factory-startup", "--python", script, "--"] + args
+           if bpy.app.binary_path else [sys.executable, script] + args)
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
     ready = False
     t0 = time.time()
     while time.time() - t0 < 60:
@@ -342,6 +426,7 @@ if __name__ == "__main__":
             results.append({"rig": k, "crashed": str(e)})
     if not argv:
         test_measure()
+        test_centimetre_rig()
         test_build_and_stick()
         test_mesh_export()
         test_addon()

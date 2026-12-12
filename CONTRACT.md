@@ -1,4 +1,4 @@
-# Just Move contract (v1.2)
+# Just Move contract (v1.6)
 
 Owner: the Rust core thread. Siblings (Blender bridge, video-to-motion) build against this file as it
 stands on `main`. Any change is announced in the **Changelog** at the bottom, never made silently.
@@ -19,10 +19,19 @@ The LLM talks to **one** MCP server: `jm mcp` (stdio). `jm` reaches Blender thro
 ## 1. Spaces and units
 
 - Core space: right-handed, **+Z up**, character faces **-Y**, character's **left is +X**. Metres.
+- (v1.4) A rig that faces **+Y** in its file is detected (`facing` in the profile) and turned 180
+  degrees about Z inside the core, so `fwd`, `side` and preview views mean the character's own front.
+  Clips are bone-local and unaffected; `verify.heads` stay in the rig.describe space.
 - (v1.1) The bridge describes the rig in **world space with the armature object's rotation and
   scale applied** ("rig.describe space"), because imported rigs often carry a 0.01 scale or a 90
   degree object rotation. Everything the core sends back (`verify.heads`) is in that same space.
   `rot` is unaffected; the bridge divides `loc` by the object scale.
+- (v1.3) **Units.** Positions in `jm.rig/1`, `jm.clip/1` (`loc`, `verify.heads`) and `jm.mesh/1` are in
+  the host's own world units. `unit_m` says how many metres one unit is (1 for metres, 0.01 for
+  centimetres). The core converts to metres on load and back on export, so every figure the core
+  or the bridge reports with an `_m` suffix, and every `m` value in the language, is real metres.
+  If a rig states no `unit_m`, a skeleton whose joints span more than 20 units in height is taken as
+  centimetres and the profile says so.
 - Quaternions are `[w, x, y, z]`. Vectors are `[x, y, z]`. Matrices are row-major 3x3 `[[..],[..],[..]]`.
 - Time is frames at the clip's `fps`; frame 0 is the first frame. The bridge chooses the scene start frame.
 
@@ -109,7 +118,9 @@ script. The bridge never needs to know about this.
 }
 ```
 
-- `head`, `tail`: rest positions, metres, in rig.describe space (section 1).
+- `head`, `tail`: rest positions in rig.describe space (section 1), in the host's units.
+- (v1.3) `unit_m` (optional): metres per unit. The bridge sends it only when the Blender scene states
+  a unit scale other than 1; otherwise the core guesses (section 1).
 - (v1.1) **Tails are not trusted.** glTF and FBX imports carry meaningless tails. If most parent
   tails do not sit on a child's head, the core rebuilds every tail from child head positions and
   says so in the profile warnings. Bone direction and length always come from heads.
@@ -152,6 +163,7 @@ Dense: one sample per frame for every animated bone. The bridge writes keys; it 
   "frame_count": 73,
   "rig_name": "Armature",
   "rig_fingerprint": "b3f1...",
+  "unit_m": 1.0,
   "tracks": [
     {
       "bone": "mixamorig:Hips",
@@ -201,7 +213,8 @@ not to hide.
 | `rig.describe` | `{"armature": "Armature"}` (optional, default active) | a `jm.rig/1` object |
 | `clip.apply` | `{"clip": <jm.clip/1>, "armature": "...", "action": "name", "start_frame": 1, "replace": true}` | `{"action": "name", "frames": [1, 73], "verify_max_error_m": 0.0002}` |
 | `render.views` | `{"armature": "...", "frames": [1, 24], "views": ["front", "side", "top", "three_quarter"], "size": 512}` | `{"images": [{"frame": 1, "view": "front", "path": "/abs/x.png"}]}` |
-| `pose.readback` | `{"armature": "...", "frames": [1, 24], "bones": ["..."]}` | `{"heads": {"bone": [[x,y,z], ...]}}` (armature space, evaluated with constraints) |
+| `render.video` (v1.4) | `{"armature": "...", "frame_start": 1, "frame_end": 97, "views": ["three_quarter", "side"], "size": 384, "out_path": "/abs/x.mp4"}` | `{"path": "/abs/x.mp4", "frames": 97, "fps": 30, ...}` |
+| `pose.readback` | `{"armature": "...", "frames": [1, 24], "bones": ["..."]}` | `{"heads": {"bone": [[x,y,z], ...]}}` (rig.describe space as of v1.1, i.e. world, evaluated with constraints) |
 
 (v1.1) Bridge extensions, defined by the bridge thread and documented in `blender/`: `mesh.measure`
 (real-mesh floor contact, slide and self-penetration), `snapshot.take` / `snapshot.list` /
@@ -211,6 +224,11 @@ fields. The core does not call these yet.
 Frames in bridge params are **scene frames** (`start_frame` + clip frame). Paths are absolute on the
 Blender machine. `render.views` should be fast (workbench or EEVEE, small size); several frames and views
 may be tiled into one contact sheet, in which case return one image with `"view": "sheet"`.
+(v1.4) `render.video` params: `frame_start`, `frame_end` (scene frames, default the scene range), `views`
+(default `["three_quarter", "side"]`), `size` (pixels per view, even, 64-1024), `step` (every Nth frame;
+playback stays real time), `engine`, `facing`, `out_path` (absolute `.mp4`). Blender renders every frame
+with one fixed framing, tiles the views side by side and writes H.264 itself; returns `{"path", "frames",
+"frame_range", "step", "fps", "views", "size", "engine", "notes", "seconds"}`. `jm host_video` calls it.
 
 The same data can travel as files when no socket is available:
 `jm map rig.json -o profile.json`, `jm compile roar.jm --rig rig.json --profile profile.json -o clip.json`.
@@ -277,6 +295,11 @@ reach hand.L 1.0s..1.4s to head+(0.1 -0.1 0.0)
 contact chain:fore.L 0s..3s rest
 step foot.L 1s..1.3s by (0.15 0)
 at 1s { chain:tail bend 40; bone:"jaw lower" bend -30 }
+limb fore tuck 0.6s..0.9s
+move 0.5s..0.7s by (0 0.2 0.1) ease in
+phase flight 0.6s..1.0s
+balance 0s..2s
+leap 0.7s dist 1.6 rise 0.3
 ```
 
 ## 9. Per-op report `jm.report/1`
@@ -295,8 +318,10 @@ warn: none
 JSON fields: `ok`, `op`, `error`, `clip {name, frames, fps, seconds}`,
 `delta {bones, frame_range, max_rot_deg {value, bone, frame}, max_pos_m {...}}`,
 `checks {foot_slide_m [{effector, max, frame}], penetration_m {max, point, frame},
-contact_gaps [{effector, max_m, frame}], joint_limits [{bone, dof, value, limit, frame}],
-max_ang_vel {deg_s, bone, frame}, com_margin_m {min, frame}, self_hits [{a, b, depth_m, frame}]}`,
+contact_gaps [{effector, max_m, frame}], crouch [{effector, min_pct, frame}], joint_limits [{bone, dof, value, limit, frame}],
+max_ang_vel {deg_s, bone, frame}, com_margin_m {min, frame, phase?}, self_hits [{a, b, depth_m, frame}],
+flow {stall {speed, frame, around}?, flights [{from, to, fall_m_s2, speed_min, speed_max, ballistic}], jolt {dv_m_s, frame}?},
+flung [{limb, from, to}], phases [{name, from, to, rise_m?, note?}]}`,
 `warnings [text]`.
 
 A failed op changes nothing and returns `ok: false` with a one-line error naming the token.
@@ -325,6 +350,36 @@ padded with weight 0. Over `max_triangles` the bridge keeps an evenly spaced sub
 (holes, not decimation) and says so in `note`. `jm host_mesh` stores the file in the session; after
 that `jm render` needs no Blender.
 
+## 11. Critic pass (`jm critique`)
+
+The core prepares the material; it never calls a model. `jm critique -s S --intent "..."` writes
+into `<session>/critic/` (or `--out`): `keys.png` (up to 12 key moments, 6 per band, side and
+three-quarter rows, one shared camera), `strip.png` (every Nth frame from the side, about 30 cells,
+camera follows the body), `motion.png` (body height and travel, limb-end speeds, limb-end heights
+with authored contacts, largest per-frame joint rotation), `facts.md`, `prompt.md` and
+`request.json`:
+
+```json
+{"format": "jm.critic_request/1", "script_hash": "16 hex", "intent": "...", "body": "quadruped",
+ "prompt": "full prompt text", "images": [{"file": "keys.png", "what": "..."}],
+ "response_schema": {"JSON schema of the verdict"}}
+```
+
+The critic answers with a verdict:
+
+```json
+{"verdict": "pass" | "revise", "summary": "...",
+ "issues": [{"severity": "must_fix" | "should_fix" | "nitpick", "time": "0.80-1.00s", "part": "forelegs",
+             "seen": "...", "fix": "...", "confidence": "high" | "medium" | "low"}]}
+```
+
+`critique --verdict JSON_OR_PATH` extracts the first JSON object with a `verdict` field from the
+text, normalises severities, sets `verdict` to `revise` exactly when there is a must-fix issue, and
+stores it in `critic/verdict.json` (plus `critic/history.jsonl`) with the script hash of the package
+it judged. With `JM_CRITIC_CMD` set (or `--run "command"`), `critique` runs
+`command "<package dir>"` itself and reads the verdict from its stdout. Over MCP, `inline: true`
+returns the images and prompt in the tool result for hosts that cannot start a second model.
+
 ## Changelog
 
 - v1 (2026-12-11): first version.
@@ -341,3 +396,18 @@ that `jm render` needs no Blender.
   - Section 8: `bone:NAME`, `chain:NAME[i]`, chain effectors, `ref` / `layer`, `step`, `contact ... rest`.
   - Section 9: report also carries `joint_limit_count` and `airborne_frames`.
 - v1.2 (2026-12-11), additive: section 10, `jm.mesh/1`, bridge method `mesh.export`, core `render`.
+- v1.3 (2026-12-11), additive: `unit_m` on `jm.rig/1` and `jm.clip/1`; centimetre rigs are converted
+  so `_m` figures are metres (Hayden's troll and goblin are 225 units tall and reported "225 m").
+  `clip.apply`'s `verify_max_error_m` and `mesh.measure` are in metres too; `mesh.measure` takes an
+  optional `unit_m`. Section 6 text fixed: `pose.readback` has returned world space since v1.1.
+- v1.4 (2026-12-11), additive: profile `facing` ("-Y" default, "+Y" turned inside the core, section 1);
+  `render.views` takes `facing`; bridge method `render.video` (MP4 of a frame range) and core `host_video`;
+  core `video` (MP4 from the core renderer, no Blender);
+  `step ... peak SHARE` (section 8); report `checks.crouch` (section 9).
+- v1.5 (2026-12-11), additive: section 8 statements `limb`, `move`, `phase`, `balance` and recipes
+  `leap`, `pounce`, `shakeoff`; core commands `limbs` and `expand`. Section 9: `com_margin_m` is now
+  given for creatures too (capsule estimate) and carries `phase` when the low point is in a launch,
+  flight, contact or strike phase; new `checks.flow`, `checks.flung`, `checks.phases`; creature limb
+  joints appear in `joint_limits` with dof `fold(solved)` or `backward(solved)`.
+- v1.6 (2026-12-11), additive: section 11 (critic): core `critique`, `jm.critic_request/1`, the verdict
+  format. (PR 9 left its number to the merge, since PRs 5 and 7 both called their change v1.3.)

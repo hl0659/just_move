@@ -26,6 +26,10 @@ pub struct RigJson {
     pub name: String,
     #[serde(default)]
     pub ground_z: Option<f64>,
+    /// (v1.3) Metres per rig unit. 1 for a metre rig, 0.01 for a centimetre rig. When absent the
+    /// core guesses from the rig's height (see `Rig::unit`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit_m: Option<f64>,
     pub bones: Vec<RigBoneJson>,
 }
 
@@ -49,12 +53,23 @@ pub struct Rig {
     pub height: f64,
     pub fingerprint: String,
     pub tails_fixed: usize,
+    /// Metres per unit of the incoming rig description. Inside the core every length is in metres:
+    /// heads, tails and ground are multiplied by this on load, and clip locations and verify
+    /// points are divided by it on export, so the host gets its own units back.
+    pub unit: f64,
+    /// Set when the unit was guessed rather than given; shown to the model.
+    pub unit_note: Option<String>,
 }
+
+/// Above this many units tall, a rig with no stated unit is taken to be in centimetres. A 20 m
+/// creature in metres would be misread; it can say `unit_m: 1`.
+pub const CM_GUESS_HEIGHT: f64 = 20.0;
 
 impl Rig {
     pub fn from_json(j: &RigJson) -> Result<Rig, String> {
         if j.format != "jm.rig/1" { return Err(format!("rig format is '{}', expected jm.rig/1", j.format)); }
         if j.bones.is_empty() { return Err("rig has no bones".into()); }
+        if let Some(u) = j.unit_m { if !(u.is_finite() && u > 0.0) { return Err(format!("rig unit_m must be a positive number of metres per unit, got {u}")); } }
         let idx: BTreeMap<&str, usize> = j.bones.iter().enumerate().map(|(i, b)| (b.name.as_str(), i)).collect();
         if idx.len() != j.bones.len() { return Err("rig has duplicate bone names".into()); }
         // topological order
@@ -125,16 +140,35 @@ impl Rig {
             } else { bones[i].tail = bones[i].head + DVec3::Z * 0.05 * extent; }
         }
         let tails_fixed = fixed;
+        // Units: everything below works in metres.
+        // Heads only, the same measure as the bridge's guess (blender/justmove_bridge/rig.py):
+        // imported tails can be junk.
+        let raw_h = hz1 - hz0;
+        let (unit, unit_note) = match j.unit_m {
+            Some(u) => (u, None),
+            None if raw_h > CM_GUESS_HEIGHT => (0.01, Some(format!("rig's joints span {raw_h:.0} units in height and states no unit; taken as centimetres ({:.2} m). If wrong, set unit_m in the rig file", raw_h * 0.01))),
+            None => (1.0, None),
+        };
+        if unit != 1.0 { for b in bones.iter_mut() { b.head *= unit; b.tail *= unit; } }
         let zmin = bones.iter().map(|b| b.head.z.min(b.tail.z)).fold(f64::MAX, f64::min);
         let zmax = bones.iter().map(|b| b.head.z.max(b.tail.z)).fold(f64::MIN, f64::max);
-        let ground_z = j.ground_z.unwrap_or(zmin);
+        let ground_z = j.ground_z.map_or(zmin, |g| g * unit);
         let height = (zmax - ground_z).max(1e-6);
         // FNV-1a over names and parents
         let mut h: u64 = 0xcbf29ce484222325;
         let mut names: Vec<String> = j.bones.iter().map(|b| format!("{}<{}", b.name, b.parent.clone().unwrap_or_default())).collect();
         names.sort();
         for s in names { for byte in s.bytes().chain([0u8]) { h ^= byte as u64; h = h.wrapping_mul(0x100000001b3); } }
-        Ok(Rig { name: j.name.clone(), bones, ground_z, height, fingerprint: format!("{h:016x}"), tails_fixed })
+        Ok(Rig { name: j.name.clone(), bones, ground_z, height, fingerprint: format!("{h:016x}"), tails_fixed, unit, unit_note })
+    }
+    /// Turn the whole rig 180 degrees about Z (for a character that faces +Y).
+    pub fn turn_around(&mut self) {
+        let q = DQuat::from_rotation_z(std::f64::consts::PI);
+        for b in self.bones.iter_mut() {
+            b.head = q * b.head;
+            b.tail = q * b.tail;
+            b.rest = (q * b.rest).normalize();
+        }
     }
     pub fn find(&self, name: &str) -> Option<usize> { self.bones.iter().position(|b| b.name == name) }
     pub fn is_ancestor(&self, a: usize, mut b: usize) -> bool {
@@ -172,7 +206,13 @@ pub struct Profile {
     pub root_bone: Option<String>,
     pub unmapped_required: Vec<String>,
     pub warnings: Vec<String>,
+    /// Which way the character looks in the rig file: "-Y" (the core's convention) or "+Y".
+    /// A "+Y" rig is turned 180 degrees about Z inside the solver, so fwd, side and the preview
+    /// views mean the character's own front. Clips are unaffected: they are bone-local.
+    #[serde(default = "minus_y")]
+    pub facing: String,
 }
+fn minus_y() -> String { "-Y".into() }
 
 // ---------- name analysis ----------
 
@@ -579,12 +619,15 @@ fn finish(rig: &Rig, mut m: Mapper, mut extra: Vec<String>) -> Profile {
     let mixed = rig.bones.iter().any(|b| b.deform) && rig.bones.iter().any(|b| !b.deform);
     let eligible: Vec<bool> = (0..rig.bones.len()).map(|b| !m.used[b] && !m.info[b].junk && (rig.bones[b].deform || !mixed)).collect();
     let elig_kids = |b: usize| -> Vec<usize> { rig.bones[b].children.iter().copied().filter(|&c| eligible[c]).collect() };
+    // A lone child that starts well away from its parent's tail branches off (a jaw under a head):
+    // it starts its own chain instead of continuing the parent's, so `chain:neck` never opens the mouth.
+    let continues = |p: usize, c: usize| (rig.bones[c].head - rig.bones[p].tail).length() <= 0.5 * rig.len(p).max(1e-9);
     for b in 0..rig.bones.len() {
         if !eligible[b] { continue; }
-        if let Some(p) = rig.bones[b].parent { if eligible[p] && elig_kids(p).len() == 1 { continue; } }
+        if let Some(p) = rig.bones[b].parent { if eligible[p] && elig_kids(p).len() == 1 && continues(p, b) { continue; } }
         let mut ch = vec![b];
         let mut cur = b;
-        loop { let k = elig_kids(cur); if k.len() != 1 { break; } cur = k[0]; ch.push(cur); }
+        loop { let k = elig_kids(cur); if k.len() != 1 || !continues(cur, k[0]) { break; } cur = k[0]; ch.push(cur); }
         let ni = &m.info[b];
         let alpha = |t: &String| !t.chars().all(|c| c.is_ascii_digit());
         let mut common: Vec<String> = vec![];
@@ -609,16 +652,39 @@ fn finish(rig: &Rig, mut m: Mapper, mut extra: Vec<String>) -> Profile {
         }
     }.map(|b| rig.bones[b].name.clone());
     let unmapped_required: Vec<String> = if humanoid { vec![] } else { missing };
-    // facing check
-    for foot in ["foot.L", "foot.R"] {
-        if let Some(b) = m.get(foot) { if rig.dir(b).y > 0.3 { extra.push("feet point toward +Y: the rig may not face -Y (core assumes -Y forward)".into()); break; } }
-    }
+    let facing = facing_of(rig, &m, humanoid);
+    if facing == "+Y" { extra.push("the character faces +Y; the core turns it around internally so fwd, side and the preview views mean its own front".into()); }
+    if let Some(n) = &rig.unit_note { extra.push(n.clone()); }
     if rig.tails_fixed > 0 { extra.push(format!("{} bone tails looked wrong and were rebuilt from child positions", rig.tails_fixed)); }
     m.warnings.extend(extra);
     Profile {
         format: "jm.profile/1".into(), rig_name: rig.name.clone(), rig_fingerprint: rig.fingerprint.clone(),
         height: (rig.height * 1000.0).round() / 1000.0, map: m.map, chains, humanoid, root_bone, unmapped_required, warnings: m.warnings,
+        facing,
     }
+}
+
+/// "-Y" or "+Y": which way the character looks. Humanoids: where the feet point. Creatures: which
+/// end the head is at (named head/skull/neck/jaw/snout bones against tail bones, or the body root),
+/// else where the paws and feet point.
+fn facing_of(rig: &Rig, m: &Mapper, humanoid: bool) -> String {
+    let plus = |b: bool| if b { "+Y".to_string() } else { "-Y".to_string() };
+    if humanoid {
+        let ys: Vec<f64> = ["foot.L", "foot.R"].iter().filter_map(|f| m.get(f)).map(|b| rig.dir(b).y).collect();
+        return plus(!ys.is_empty() && ys.iter().sum::<f64>() / ys.len() as f64 > 0.3);
+    }
+    let has = |b: usize, words: &[&str]| m.info[b].tokens.iter().any(|t| words.iter().any(|w| t == w));
+    let mean_y = |words: &[&str]| -> Option<f64> {
+        let v: Vec<f64> = (0..rig.bones.len()).filter(|&b| has(b, words)).map(|b| rig.bones[b].head.y).collect();
+        if v.is_empty() { None } else { Some(v.iter().sum::<f64>() / v.len() as f64) }
+    };
+    let front = mean_y(&["head", "skull", "neck", "jaw", "mandible", "snout", "muzzle", "nose"]);
+    let back = mean_y(&["tail"]);
+    let span = rig.bones.iter().map(|b| b.head.y).fold(f64::MIN, f64::max) - rig.bones.iter().map(|b| b.head.y).fold(f64::MAX, f64::min);
+    if let (Some(f), Some(b)) = (front, back) { if (f - b).abs() > 0.1 * span { return plus(f > b); } }
+    let paws: Vec<f64> = (0..rig.bones.len()).filter(|&b| has(b, &["paw", "foot", "hoof", "toe", "toes"])).map(|b| rig.dir(b).y).collect();
+    if !paws.is_empty() { let y = paws.iter().sum::<f64>() / paws.len() as f64; if y.abs() > 0.3 { return plus(y > 0.0); } }
+    "-Y".into()
 }
 
 pub fn profile_summary(p: &Profile) -> String {

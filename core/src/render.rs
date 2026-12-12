@@ -10,8 +10,10 @@ pub struct Mesh { pub verts: Vec<DVec3>, pub tris: Vec<[u32; 3]>, pub skin: Vec<
 impl Mesh {
     pub fn from_json(v: &serde_json::Value, s: &Solver) -> Result<Mesh, String> {
         if v["format"] != "jm.mesh/1" { return Err("mesh format is not jm.mesh/1".into()); }
-        let p3 = |x: &serde_json::Value| -> Option<DVec3> { let a = x.as_array()?; Some(DVec3::new(a.first()?.as_f64()?, a.get(1)?.as_f64()?, a.get(2)?.as_f64()?)) };
-        let verts: Vec<DVec3> = v["vertices"].as_array().ok_or("mesh has no vertices")?.iter().map(|x| p3(x).ok_or("bad vertex")).collect::<Result<_, _>>()?;
+        // mesh positions arrive in the host's units, like the rig; the core works in metres
+        let u = s.rig.unit;
+        let p3 = |x: &serde_json::Value| -> Option<DVec3> { let a = x.as_array()?; Some(DVec3::new(a.first()?.as_f64()?, a.get(1)?.as_f64()?, a.get(2)?.as_f64()?) * u) };
+        let verts: Vec<DVec3> = v["vertices"].as_array().ok_or("mesh has no vertices")?.iter().map(|x| p3(x).map(|p| s.from_file(p)).ok_or("bad vertex")).collect::<Result<_, _>>()?;
         let tris: Vec<[u32; 3]> = v["triangles"].as_array().ok_or("mesh has no triangles")?.iter().map(|x| { let a = x.as_array()?; Some([a.first()?.as_u64()? as u32, a.get(1)?.as_u64()? as u32, a.get(2)?.as_u64()? as u32]) }).collect::<Option<_>>().ok_or("bad triangle")?;
         if tris.iter().flatten().any(|&i| i as usize >= verts.len()) { return Err("mesh triangle index out of range".into()); }
         let names: Vec<Option<usize>> = v["skin"]["bones"].as_array().map(|a| a.iter().map(|n| n.as_str().and_then(|n| s.rig.find(n))).collect()).unwrap_or_default();
@@ -84,12 +86,13 @@ fn mannequin(s: &Solver, fr: &Frame) -> Vec<Tri> {
     out
 }
 
-const FONT: [(char, [u8; 5]); 24] = [
+const FONT: [(char, [u8; 5]); 28] = [
     ('0', [7, 5, 5, 5, 7]), ('1', [2, 6, 2, 2, 7]), ('2', [7, 1, 7, 4, 7]), ('3', [7, 1, 7, 1, 7]), ('4', [5, 5, 7, 1, 1]),
     ('5', [7, 4, 7, 1, 7]), ('6', [7, 4, 7, 5, 7]), ('7', [7, 1, 2, 2, 2]), ('8', [7, 5, 7, 5, 7]), ('9', [7, 5, 7, 1, 7]),
     ('.', [0, 0, 0, 0, 2]), ('f', [3, 4, 6, 4, 4]), ('s', [3, 4, 2, 1, 6]), ('r', [0, 3, 4, 4, 4]), ('o', [0, 7, 5, 5, 7]),
     ('n', [0, 6, 5, 5, 5]), ('t', [2, 7, 2, 2, 3]), ('i', [2, 0, 2, 2, 2]), ('d', [1, 1, 7, 5, 7]), ('e', [7, 5, 7, 4, 7]),
     ('q', [7, 5, 7, 1, 1]), ('p', [7, 5, 7, 4, 4]), ('/', [1, 1, 2, 4, 4]), (' ', [0, 0, 0, 0, 0]),
+    ('b', [4, 4, 7, 5, 7]), ('a', [0, 7, 1, 7, 7]), ('c', [0, 7, 4, 4, 7]), ('k', [4, 5, 6, 6, 5]),
 ];
 
 struct Img { w: usize, h: usize, px: Vec<[f64; 3]>, z: Vec<f64> }
@@ -125,82 +128,185 @@ impl Img {
 
 pub struct Options<'a> { pub frames: &'a [usize], pub views: &'a [String], pub size: usize, pub mesh: Option<&'a Mesh> }
 
+const SS: usize = 2; // supersampling
+
+fn geometry(s: &Solver, fr: &Frame, mesh: Option<&Mesh>) -> Vec<Tri> {
+    match mesh { Some(m) => { let p = m.posed(s, fr); m.tris.iter().map(|t| ([p[t[0] as usize], p[t[1] as usize], p[t[2] as usize]], [0.72, 0.72, 0.75])).collect() } None => mannequin(s, fr) }
+}
+
+/// Bounds of what is drawn at one frame (posed vertices for a mesh, capsules for the mannequin).
+fn bounds(s: &Solver, fr: &Frame, mesh: Option<&Mesh>) -> (DVec3, DVec3) {
+    let (mut lo, mut hi) = (DVec3::splat(f64::MAX), DVec3::splat(f64::MIN));
+    match mesh {
+        Some(m) => for p in m.posed(s, fr) { lo = lo.min(p); hi = hi.max(p); },
+        None => for t in mannequin(s, fr) { for p in t.0 { lo = lo.min(p); hi = hi.max(p); } },
+    }
+    (lo, hi)
+}
+
+struct Cam { dir: DVec3, right: DVec3, up: DVec3, light: DVec3, label: &'static str }
+
+fn cam(view: &str) -> Result<Cam, String> {
+    let (dir, label) = match view {
+        "front" => (DVec3::new(0.0, 1.0, 0.0), "front"), "back" => (DVec3::new(0.0, -1.0, 0.0), "back"),
+        "side" => (DVec3::new(1.0, 0.0, 0.0), "side"), "side_r" => (DVec3::new(-1.0, 0.0, 0.0), "side r"),
+        "three_quarter" | "3q" => (DVec3::new(0.62, 0.68, -0.39).normalize(), "3/4"),
+        "top" => (DVec3::new(0.0, 0.001, -1.0).normalize(), "top"),
+        other => return Err(format!("unknown view '{other}' (front back side side_r three_quarter top)")),
+    };
+    let right = if view == "top" { DVec3::X } else { dir.cross(DVec3::Z).normalize() };
+    let up = right.cross(dir).normalize();
+    let light = (-dir * 0.7 + up * 0.6 - right * 0.35).normalize();
+    Ok(Cam { dir, right, up, light, label })
+}
+
+/// Draw one cell: floor grid, flat shadow, then the body with a depth buffer.
+#[allow(clippy::too_many_arguments)]
+fn draw_cell(img: &mut Img, s: &Solver, g: &[Tri], k: &Cam, (ox, oy, cell): (usize, usize, usize), center: DVec3, radius: f64, label: &str) {
+    let clip = (ox, oy, ox + cell, oy + cell);
+    let gz = s.rig.ground_z;
+    let scale = cell as f64 * 0.46 / radius;
+    let proj = |p: DVec3| { let r = p - center; (ox as f64 + cell as f64 * 0.5 + r.dot(k.right) * scale, oy as f64 + cell as f64 * 0.5 - r.dot(k.up) * scale, r.dot(k.dir)) };
+    let dir = k.dir;
+    // the grid is anchored to world lines, so a follow camera shows the floor sliding past
+    let step = s.rig.height * 0.25;
+    let ext = radius * 1.6;
+    let n = (ext / step).ceil() as i64;
+    let lw = 0.004 * s.rig.height;
+    let (gx, gy) = ((center.x / step).round() * step, (center.y / step).round() * step);
+    for kk in -n..=n {
+        let t = kk as f64 * step;
+        for (a, b, wv) in [(DVec3::new(center.x - ext, gy + t, gz), DVec3::new(center.x + ext, gy + t, gz), DVec3::Y * lw), (DVec3::new(gx + t, center.y - ext, gz), DVec3::new(gx + t, center.y + ext, gz), DVec3::X * lw)] {
+            let wv = if dir.z.abs() < 0.05 { DVec3::Z * lw } else { wv };
+            img.tri([proj(a - wv), proj(b - wv), proj(b + wv)], [0.84, 0.84, 0.86], clip, false);
+            img.tri([proj(a - wv), proj(b + wv), proj(a + wv)], [0.84, 0.84, 0.86], clip, false);
+        }
+    }
+    if dir.z.abs() > 0.05 { for t in g { let q = t.0.map(|p| proj(DVec3::new(p.x, p.y, gz))); img.tri(q, [0.74, 0.74, 0.77], clip, false); } }
+    for t in g {
+        let mut nrm = (t.0[1] - t.0[0]).cross(t.0[2] - t.0[0]).normalize_or_zero();
+        if nrm.dot(dir) > 0.0 { nrm = -nrm; }
+        let sh = 0.38 + 0.62 * nrm.dot(k.light).max(0.0);
+        img.tri(t.0.map(proj), [t.1[0] * sh, t.1[1] * sh, t.1[2] * sh], clip, true);
+    }
+    img.text(ox + 6 * SS, oy + 6 * SS, label, 2 * SS, [0.25, 0.25, 0.3]);
+}
+
+fn cell_label(c: &Compiled, f: usize, k: &Cam) -> String { format!("f{} {:.2}s {}", f, f as f64 / c.fps, k.label) }
+
+/// Box-filter the supersampled image down to packed RGB8.
+fn downsample(img: &Img) -> (usize, usize, Vec<u8>) {
+    let (ow, oh) = (img.w / SS, img.h / SS);
+    let mut bytes = Vec::with_capacity(ow * oh * 3);
+    for y in 0..oh { for x in 0..ow {
+        let mut acc = [0.0; 3];
+        for dy in 0..SS { for dx in 0..SS { let p = img.px[(y * SS + dy) * img.w + x * SS + dx]; for k in 0..3 { acc[k] += p[k]; } } }
+        for k in 0..3 { bytes.push((acc[k] / (SS * SS) as f64 * 255.0).clamp(0.0, 255.0) as u8); }
+    } }
+    (ow, oh, bytes)
+}
+
 /// Returns PNG bytes of the contact sheet: one column per frame, one row per view.
-pub fn sheet(s: &Solver, c: &Compiled, o: &Options) -> Result<Vec<u8>, String> {
-    let ss = 2; // supersampling
-    let cell = o.size.clamp(64, 1024) * ss;
-    let (cols, rows) = (o.frames.len().max(1), o.views.len().max(1));
+pub fn sheet(s: &Solver, c: &Compiled, o: &Options) -> Result<Vec<u8>, String> { sheet_grid(s, c, o, o.frames.len(), false) }
+
+/// Like `sheet`, but frames wrap after `cols` columns: each band of frames has one row per view.
+/// Camera and framing are the same in every cell, so travel and height stay comparable; with
+/// `follow` the camera instead tracks the body sideways (same scale, same height in every cell),
+/// so the character fills the cell and only the floor grid shows the travel.
+pub fn sheet_grid(s: &Solver, c: &Compiled, o: &Options, cols: usize, follow: bool) -> Result<Vec<u8>, String> {
+    let cell = o.size.clamp(64, 1024) * SS;
+    let cols = cols.clamp(1, o.frames.len().max(1));
+    let nviews = o.views.len().max(1);
+    let rows = nviews * o.frames.len().max(1).div_ceil(cols);
     let (w, h) = (cell * cols, cell * rows);
-    if w / ss * (h / ss) > 40_000_000 { return Err("contact sheet too large; use fewer frames or a smaller size".into()); }
+    if w / SS * (h / SS) > 40_000_000 { return Err("contact sheet too large; use fewer frames or a smaller size".into()); }
+    let cams: Vec<Cam> = o.views.iter().map(|v| cam(v)).collect::<Result<_, _>>()?;
     let mut img = Img { w, h, px: vec![[0.96, 0.96, 0.97]; w * h], z: vec![f64::MAX; w * h] };
     // geometry per frame, and a framing that is the same for every cell so travel stays visible
-    let geo: Vec<Vec<Tri>> = o.frames.iter().map(|&f| {
-        let fr = &c.frames[f.min(c.frames.len() - 1)];
-        match o.mesh { Some(m) => { let p = m.posed(s, fr); m.tris.iter().map(|t| ([p[t[0] as usize], p[t[1] as usize], p[t[2] as usize]], [0.72, 0.72, 0.75])).collect() } None => mannequin(s, fr) }
-    }).collect();
+    let geo: Vec<Vec<Tri>> = o.frames.iter().map(|&f| geometry(s, &c.frames[f.min(c.frames.len() - 1)], o.mesh)).collect();
     let (mut lo, mut hi) = (DVec3::splat(f64::MAX), DVec3::splat(f64::MIN));
     for g in &geo { for t in g { for p in t.0 { lo = lo.min(p); hi = hi.max(p); } } }
     if lo.x > hi.x { return Err("nothing to draw".into()); }
     lo.z = lo.z.min(s.rig.ground_z);
     let center = (lo + hi) * 0.5;
-    let radius = ((hi - lo).length() * 0.5).max(1e-6);
-    let gz = s.rig.ground_z;
-    for (ri, view) in o.views.iter().enumerate() {
-        let dir = match view.as_str() {
-            "front" => DVec3::new(0.0, 1.0, 0.0), "back" => DVec3::new(0.0, -1.0, 0.0),
-            "side" => DVec3::new(1.0, 0.0, 0.0), "side_r" => DVec3::new(-1.0, 0.0, 0.0),
-            "three_quarter" | "3q" => DVec3::new(0.62, 0.68, -0.39).normalize(),
-            "top" => DVec3::new(0.0, 0.001, -1.0).normalize(),
-            other => return Err(format!("unknown view '{other}' (front back side side_r three_quarter top)")),
-        };
-        let right = if view == "top" { DVec3::X } else { dir.cross(DVec3::Z).normalize() };
-        let up = right.cross(dir).normalize();
-        let light = (-dir * 0.7 + up * 0.6 - right * 0.35).normalize();
-        let scale = cell as f64 * 0.46 / radius;
+    let mut radius = ((hi - lo).length() * 0.5).max(1e-6);
+    // per-cell centres when following: the middle of that frame's own bounds, at the shared height
+    let centers: Vec<DVec3> = geo.iter().map(|g| {
+        if !follow { return center; }
+        let (mut a, mut b) = (DVec3::splat(f64::MAX), DVec3::splat(f64::MIN));
+        for t in g { for p in t.0 { a = a.min(p); b = b.max(p); } }
+        if a.x > b.x { return center; }
+        let m = (a + b) * 0.5;
+        DVec3::new(m.x, m.y, center.z)
+    }).collect();
+    if follow {
+        radius = geo.iter().zip(&centers).map(|(g, m)| g.iter().flat_map(|t| t.0).map(|p| { let d = p - *m; (d.x * d.x + d.y * d.y).sqrt().max((d.z).abs()) }).fold(0.0, f64::max)).fold(1e-6, f64::max) * 1.15;
+    }
+    for (ri, k) in cams.iter().enumerate() {
         for (ci, g) in geo.iter().enumerate() {
-            let (ox, oy) = (ci * cell, ri * cell);
-            let clip = (ox, oy, ox + cell, oy + cell);
-            let proj = |p: DVec3| { let r = p - center; (ox as f64 + cell as f64 * 0.5 + r.dot(right) * scale, oy as f64 + cell as f64 * 0.5 - r.dot(up) * scale, r.dot(dir)) };
-            // floor: a grid, then flat shadows straight down, then the body with a depth buffer
-            let step = s.rig.height * 0.25;
-            let ext = radius * 1.6;
-            let n = (ext / step).ceil() as i64;
-            let lw = 0.004 * s.rig.height;
-            for k in -n..=n {
-                let t = k as f64 * step;
-                for (a, b, wv) in [(DVec3::new(center.x - ext, center.y + t, gz), DVec3::new(center.x + ext, center.y + t, gz), DVec3::Y * lw), (DVec3::new(center.x + t, center.y - ext, gz), DVec3::new(center.x + t, center.y + ext, gz), DVec3::X * lw)] {
-                    let wv = if dir.z.abs() < 0.05 { DVec3::Z * lw } else { wv };
-                    img.tri([proj(a - wv), proj(b - wv), proj(b + wv)], [0.84, 0.84, 0.86], clip, false);
-                    img.tri([proj(a - wv), proj(b + wv), proj(a + wv)], [0.84, 0.84, 0.86], clip, false);
-                }
-            }
-            if dir.z.abs() > 0.05 { for t in g { let q = t.0.map(|p| proj(DVec3::new(p.x, p.y, gz))); img.tri(q, [0.74, 0.74, 0.77], clip, false); } }
-            for t in g {
-                let mut nrm = (t.0[1] - t.0[0]).cross(t.0[2] - t.0[0]).normalize_or_zero();
-                if nrm.dot(dir) > 0.0 { nrm = -nrm; }
-                let sh = 0.38 + 0.62 * nrm.dot(light).max(0.0);
-                img.tri(t.0.map(proj), [t.1[0] * sh, t.1[1] * sh, t.1[2] * sh], clip, true);
-            }
             let f = o.frames[ci].min(c.frames.len() - 1);
-            let label = format!("f{} {:.2}s {}", f, f as f64 / c.fps, match view.as_str() { "three_quarter" | "3q" => "3/4", "side_r" => "side r", v => v });
-            img.text(ox + 6 * ss, oy + 6 * ss, &label, 2 * ss, [0.25, 0.25, 0.3]);
+            let (ox, oy) = ((ci % cols) * cell, ((ci / cols) * nviews + ri) * cell);
+            draw_cell(&mut img, s, g, k, (ox, oy, cell), centers[ci], radius, &cell_label(c, f, k));
         }
     }
-    // downsample and encode
-    let (ow, oh) = (w / ss, h / ss);
-    let mut bytes = Vec::with_capacity(ow * oh * 3);
-    for y in 0..oh { for x in 0..ow {
-        let mut acc = [0.0; 3];
-        for dy in 0..ss { for dx in 0..ss { let p = img.px[(y * ss + dy) * w + x * ss + dx]; for k in 0..3 { acc[k] += p[k]; } } }
-        for k in 0..3 { bytes.push((acc[k] / (ss * ss) as f64 * 255.0).clamp(0.0, 255.0) as u8); }
-    } }
+    let (ow, oh, bytes) = downsample(&img);
+    encode_png(ow, oh, &bytes)
+}
+
+pub fn encode_png(w: usize, h: usize, rgb: &[u8]) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
     {
-        let mut enc = png::Encoder::new(&mut out, ow as u32, oh as u32);
+        let mut enc = png::Encoder::new(&mut out, w as u32, h as u32);
         enc.set_color(png::ColorType::Rgb);
         enc.set_depth(png::BitDepth::Eight);
         let mut wr = enc.write_header().map_err(|e| e.to_string())?;
-        wr.write_image_data(&bytes).map_err(|e| e.to_string())?;
+        wr.write_image_data(rgb).map_err(|e| e.to_string())?;
     }
     Ok(out)
+}
+
+pub struct VideoOptions<'a> { pub frames: &'a [usize], pub views: &'a [String], pub size: usize, pub mesh: Option<&'a Mesh>, pub follow: bool, pub fps: f64 }
+
+pub struct VideoInfo { pub width: usize, pub height: usize, pub frames: usize, pub seconds_render: f64 }
+
+/// Root bone used by the follow camera: the mapped hips, else the rig's first bone.
+fn root_bone(s: &Solver) -> usize { s.driven.iter().find(|d| d.kind == Kind::Hips).map(|d| d.bone).unwrap_or(0) }
+
+/// One video frame per entry of `frames`, the views side by side. Framing is computed over the whole
+/// range first (fixed camera), or relative to the root's ground track when `follow` is on.
+pub fn video(s: &Solver, c: &Compiled, o: &VideoOptions) -> Result<(Vec<u8>, VideoInfo), String> {
+    let t0 = std::time::Instant::now();
+    if o.frames.is_empty() { return Err("no frames to render".into()); }
+    let cell = (o.size.clamp(64, 1024) / 2) * 2;
+    let cams: Vec<Cam> = o.views.iter().map(|v| cam(v)).collect::<Result<_, _>>()?;
+    let (ow, oh) = (cell * cams.len(), cell);
+    if ow > 4096 { return Err(format!("video would be {ow} px wide; use fewer views or a smaller size (max 4096)")); }
+    let last = c.frames.len() - 1;
+    let root = root_bone(s);
+    // pass 1: framing
+    let per: Vec<(DVec3, DVec3, DVec3)> = o.frames.iter().map(|&f| { let fr = &c.frames[f.min(last)]; let (lo, hi) = bounds(s, fr, o.mesh); (lo, hi, fr.heads[root]) }).collect();
+    let mean_root = per.iter().map(|p| p.2).sum::<DVec3>() / per.len() as f64;
+    let offset = |r: DVec3| if o.follow { DVec3::new(r.x - mean_root.x, r.y - mean_root.y, 0.0) } else { DVec3::ZERO };
+    let (mut lo, mut hi) = (DVec3::splat(f64::MAX), DVec3::splat(f64::MIN));
+    for (a, b, r) in &per { lo = lo.min(*a - offset(*r)); hi = hi.max(*b - offset(*r)); }
+    if lo.x > hi.x { return Err("nothing to draw".into()); }
+    lo.z = lo.z.min(s.rig.ground_z);
+    let center = (lo + hi) * 0.5;
+    let radius = ((hi - lo).length() * 0.5).max(1e-6);
+    // pass 2: draw and encode
+    let mut mp4 = crate::video::Mp4::new(ow, oh, o.fps)?;
+    let (w, h) = (ow * SS, oh * SS);
+    let mut img = Img { w, h, px: vec![], z: vec![] };
+    for (i, &f) in o.frames.iter().enumerate() {
+        let fr = &c.frames[f.min(last)];
+        img.px = vec![[0.96, 0.96, 0.97]; w * h];
+        img.z = vec![f64::MAX; w * h];
+        let g = geometry(s, fr, o.mesh);
+        let ctr = center + offset(per[i].2);
+        for (ci, k) in cams.iter().enumerate() { draw_cell(&mut img, s, &g, k, (ci * cell * SS, 0, cell * SS), ctr, radius, &cell_label(c, f.min(last), k)); }
+        let (_, _, rgb) = downsample(&img);
+        mp4.push(&rgb)?;
+    }
+    let n = mp4.frames();
+    Ok((mp4.finish()?, VideoInfo { width: ow, height: oh, frames: n, seconds_render: t0.elapsed().as_secs_f64() }))
 }

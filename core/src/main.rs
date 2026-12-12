@@ -2,12 +2,17 @@ mod api;
 mod canon;
 mod checks;
 mod compile;
+mod critic;
 mod demo;
 mod lang;
+mod limbs;
 mod mcp;
+mod physics;
+mod recipes;
 mod render;
 mod rig;
 mod svg;
+mod video;
 #[cfg(test)]
 mod tests;
 
@@ -27,13 +32,17 @@ fn main() {
         let key = match x.as_str() { "-s" => Some("session".to_string()), "-o" => Some("out".to_string()), "-n" => Some("n".to_string()), k if k.starts_with("--") => Some(k[2..].to_string()), _ => None };
         match key {
             Some(k) if k == "json" => { a.insert(k, json!(true)); }
+            // switches: bare `--follow`, or `--follow true|false`
+            Some(k) if matches!(k.as_str(), "follow" | "open" | "mannequin") => {
+                match args.get(i + 1).map(|v| v.as_str()) { Some(v @ ("true" | "false")) => { a.insert(k, json!(v == "true")); i += 1; } _ => { a.insert(k, json!(true)); } }
+            }
             Some(k) => { i += 1; match args.get(i) { Some(v) => { a.insert(k, json!(v)); } None => { eprintln!("ERR --{k} needs a value"); std::process::exit(2); } } }
             None => pos.push(x.clone()),
         }
         i += 1;
     }
-    let main_arg = match cmd.as_str() { "op" => "text", "set" => "text", "rig_map" | "new" => "rig", "look" => "time", "checkpoint" | "rollback" => "name", "compile" => "script", "demo_rig" => "style", _ => "" };
-    if matches!(cmd.as_str(), "set" | "del") && !pos.is_empty() && !a.contains_key("n") { a.insert("n".into(), json!(pos.remove(0))); }
+    let main_arg = match cmd.as_str() { "op" => "text", "set" => "text", "rig_map" | "new" => "rig", "look" => "time", "checkpoint" | "rollback" => "name", "compile" => "script", "demo_rig" => "style", "critique" => "intent", _ => "" };
+    if matches!(cmd.as_str(), "set" | "del" | "expand") && !pos.is_empty() && !a.contains_key("n") { a.insert("n".into(), json!(pos.remove(0))); }
     if !main_arg.is_empty() && !pos.is_empty() && !a.contains_key(main_arg) { a.insert(main_arg.into(), json!(pos.join(" "))); }
     match api::call(cmd, &Value::Object(a)) {
         Ok(t) => println!("{t}"),

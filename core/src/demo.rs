@@ -39,7 +39,7 @@ fn wolf() -> RigJson {
     }
     let mut par = "body_base".to_string();
     for i in 0..5 { let n = format!("tail_{:02}", i + 1); let h = v(0.0, 0.47 + 0.11 * i as f64, 0.7 - 0.06 * i as f64); add(&n, Some(&par), h, h + v(0.0, 0.11, -0.06), true); par = n; }
-    RigJson { format: "jm.rig/1".into(), name: "demo_wolf".into(), ground_z: Some(0.0), bones }
+    RigJson { format: "jm.rig/1".into(), name: "demo_wolf".into(), ground_z: Some(0.0), unit_m: None, bones }
 }
 
 /// style: "mixamo" (T-pose, Mixamo names) or "ue" (A-pose, Unreal-style names, root bone,
@@ -138,5 +138,5 @@ pub fn demo_rig(style: &str) -> Result<RigJson, String> {
             bones.push(RigBoneJson { name: name(k, side), parent, head: h.to_array(), tail: t.to_array(), rest: rest_matrix(h, t, roll), deform: true, connected: false, inherit_rotation: true });
         }
     }
-    Ok(RigJson { format: "jm.rig/1".into(), name: format!("demo_{style}"), ground_z: Some(0.0), bones })
+    Ok(RigJson { format: "jm.rig/1".into(), name: format!("demo_{style}"), ground_z: Some(0.0), unit_m: None, bones })
 }

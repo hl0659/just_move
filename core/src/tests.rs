@@ -188,6 +188,10 @@ fn language_round_trips_and_rejects_nonsense() {
     assert!(lang::parse("wiggle head 3").is_err());
     assert!(lang::parse("at 0.5 roar").is_err());
     assert!(lang::parse("pose x { head }").is_err());
+    // non-finite numbers used to parse, get committed, and then panic every later compile
+    for src in ["at nans { head bend 10 }", "at 0.5s { head bend inf }", "contact foot.L 0.5s..infs", "clip x fps NaN", "step foot.L 0s..1s by (0 nanm) lift 0.1"] {
+        assert!(lang::parse(src).is_err(), "accepted non-finite number: {src}");
+    }
     let q = lang::parse("at 0s { bone:\"head 1\" bend 10 }").unwrap();
     assert_eq!(lang::parse(&q[0].1).unwrap()[0].0, q[0].0);
     let s = solver("demo_mixamo");
@@ -411,4 +415,471 @@ fn maps_metahuman_fingers_and_ignores_correctives() {
     for bad in ["upperarm_bck", "upperarm_fwd", "upperarm_bicep", "index_bulge", "index_mcp", "index_side_out", "index_palm_mid"] {
         assert!(!prof.chains.keys().any(|k| k.contains(bad)), "corrective/helper leaked into chains: {bad} in {:?}", prof.chains.keys().collect::<Vec<_>>());
     }
+}
+
+/// Largest frame-to-frame change (degrees) of any chain bone's world rotation, and where.
+fn worst_chain_step(s: &Solver, c: &Compiled, chains: &[&str]) -> (f64, usize, String) {
+    let mut worst = (0.0, 0, String::new());
+    for name in chains {
+        for &d in &s.chains[*name] {
+            let b = s.driven[d].bone;
+            for f in 1..c.frames.len() {
+                let a = c.frames[f - 1].w[b].angle_between(c.frames[f].w[b]).to_degrees();
+                if a > worst.0 { worst = (a, f, s.rig.bones[b].name.clone()); }
+            }
+        }
+    }
+    worst
+}
+
+#[test]
+fn planted_creature_legs_fold_smoothly_in_a_deep_crouch() {
+    // Regression: Hayden's Ash Hound howl. Four planted multi-bone legs while the body drops by a
+    // fifth of its height. The chain solver used to restart FABRIK from the FK pose every frame, so
+    // at some depth the knees and hocks jumped to the other fold (70-150 degrees in one frame).
+    let s = solver("demo_wolf");
+    let legs = ["fore.L", "fore.R", "rear.L", "rear.R"];
+    for drop in [0.10, 0.16, 0.22, 0.28] {
+        let src = format!("clip crouch fps 30 len 2s base tpose\n\
+            contact chain:fore.L 0s..2s rest\ncontact chain:fore.R 0s..2s rest\n\
+            contact chain:rear.L 0s..2s rest\ncontact chain:rear.R 0s..2s rest\n\
+            at 0s {{ root up 0 }}\nat 1s {{ root up -{drop} fwd 0.04; chain:back bend 10 }} ease inout\nat 2s {{ root up 0 fwd 0; chain:back bend 0 }} ease inout");
+        let c = build(&s, &src);
+        let (deg, f, bone) = worst_chain_step(&s, &c, &legs);
+        // the body moves at most ~1.4 cm a frame here; a smooth fold turns a joint a few degrees
+        assert!(deg < 8.0, "drop {drop}: {bone} turns {deg:.1} deg between frames {} and {f}", f - 1);
+        // the paws stay planted and every knee keeps the side it bends to in the rest pose
+        for leg in legs {
+            let bones = &s.chains[leg];
+            let paw = s.driven[*bones.last().unwrap()].bone;
+            let rest = s.rig.bones[paw].tail;
+            for (fi, fr) in c.frames.iter().enumerate() {
+                let tip = s.tail(fr, paw);
+                assert!((tip - rest).length() < 2e-3, "drop {drop} {leg} f{fi}: paw slid {:.4} m", (tip - rest).length());
+                for j in 1..bones.len() - 1 {
+                    let (a, b, cc) = (s.driven[bones[j - 1]].bone, s.driven[bones[j]].bone, s.driven[bones[j + 1]].bone);
+                    let rest_n = (s.rig.bones[b].head - s.rig.bones[a].head).cross(s.rig.bones[cc].head - s.rig.bones[b].head);
+                    let now_n = (fr.heads[b] - fr.heads[a]).cross(fr.heads[cc] - fr.heads[b]);
+                    if rest_n.length() > 1e-4 && now_n.length() > 1e-4 {
+                        assert!(rest_n.dot(now_n) > 0.0, "drop {drop} {leg} f{fi}: joint {} folded the wrong way", s.rig.bones[b].name);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn wolf_json() -> rig::RigJson {
+    let p = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/rigs/rig_demo_wolf.json");
+    serde_json::from_str(&std::fs::read_to_string(p).unwrap()).unwrap()
+}
+
+#[test]
+fn creature_facing_plus_y_is_turned_around_and_clips_do_not_change() {
+    // Hayden's Ash Hound faces +Y. The core assumes -Y, so `fwd` walked it backwards and the preview's
+    // "front" showed its tail. Turn the demo wolf around in the file and check the core notices and
+    // undoes it: same bone-local clip, verify heads handed back in the file's own space.
+    let mut j = wolf_json();
+    for b in j.bones.iter_mut() {
+        b.head = [-b.head[0], -b.head[1], b.head[2]];
+        b.tail = [-b.tail[0], -b.tail[1], b.tail[2]];
+        for k in 0..3 { b.rest[0][k] = -b.rest[0][k]; b.rest[1][k] = -b.rest[1][k]; }
+    }
+    let turned = rig::Rig::from_json(&j).unwrap();
+    let prof = rig::auto_map(&turned);
+    assert_eq!(prof.facing, "+Y", "turned wolf not detected: {:?}", prof.warnings);
+    assert_eq!(rig::auto_map(&rig::Rig::from_json(&wolf_json()).unwrap()).facing, "-Y");
+    let (a, b) = (solver("demo_wolf"), Solver::new(turned, &prof).unwrap());
+    let src = "clip w fps 30 len 1s base tpose\ncontact chain:fore.L 0s..1s rest\nat 0.5s { root fwd 0.05 up -0.05; chain:throat bend 20 side 10; chain:tail side 15 }";
+    let (ca, cb) = (build(&a, src), build(&b, src));
+    let (ea, eb) = (a.export(&ca), b.export(&cb));
+    let worst = ea["tracks"].as_array().unwrap().iter().zip(eb["tracks"].as_array().unwrap()).flat_map(|(x, y)| {
+        assert_eq!(x["bone"], y["bone"]);
+        let f = |v: &serde_json::Value| v.as_array().unwrap().iter().flat_map(|q| q.as_array().unwrap().iter().map(|n| n.as_f64().unwrap()).collect::<Vec<_>>()).collect::<Vec<_>>();
+        let mut d: Vec<f64> = f(&x["rot"]).iter().zip(f(&y["rot"])).map(|(p, q)| (p - q).abs()).collect();
+        if !x["loc"].is_null() { d.extend(f(&x["loc"]).iter().zip(f(&y["loc"])).map(|(p, q)| (p - q).abs())); }
+        d
+    }).fold(0.0, f64::max);
+    assert!(worst < 1e-5, "the turned rig gets a different clip (worst channel difference {worst})");
+    // forward is toward the head: +Y in the turned file
+    let hips = b.root_bone.unwrap();
+    let ha = &eb["verify"]["heads"][b.rig.bones[hips].name.as_str()];
+    let y0 = ha[0][1].as_f64().unwrap();
+    let ymid = ha[1][1].as_f64().unwrap().max(ha[2][1].as_f64().unwrap());
+    assert!(ymid > y0 + 0.01, "fwd moved the turned wolf toward its tail ({y0:.3} -> {ymid:.3})");
+    let ja = &ea["verify"]["heads"][a.rig.bones[a.root_bone.unwrap()].name.as_str()];
+    assert!((ja[1][1].as_f64().unwrap() + ha[1][1].as_f64().unwrap()).abs() < 1e-5, "verify heads are not in the file's own space");
+}
+
+#[test]
+fn a_jaw_under_the_head_is_its_own_chain() {
+    // The Ash Hound's head has one child, the jaw, which starts under the skull rather than at the
+    // head's tail. It used to become the last link of the neck chain, so `chain:neck bend` opened the mouth.
+    let mut j = wolf_json();
+    j.bones.retain(|b| !b.name.starts_with("ear_"));
+    let prof = rig::auto_map(&rig::Rig::from_json(&j).unwrap());
+    let holder = prof.chains.iter().find(|(_, v)| v.iter().any(|b| b == "mandible")).map(|(k, v)| (k.clone(), v.clone())).unwrap();
+    assert_eq!(holder.1, vec!["mandible".to_string()], "mandible ended up inside chain {} = {:?}", holder.0, holder.1);
+    assert!(prof.chains.values().any(|v| v.contains(&"throat_01".to_string()) && v.contains(&"skull".to_string())), "the throat chain should still reach the skull: {:?}", prof.chains);
+}
+
+/// A rig authored in centimetres (Unreal, many FBX exports, Hayden's troll and goblin) must give
+/// the same motion and the same metre figures as the same rig in metres, and the clip must come
+/// back in the host's own units.
+#[test]
+fn centimetre_rig_reports_in_metres_and_exports_in_its_own_units() {
+    let p = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/rigs/rig_xbot.json");
+    let mut j: rig::RigJson = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+    let m_rig = rig::Rig::from_json(&j).unwrap();
+    for b in j.bones.iter_mut() { for k in 0..3 { b.head[k] *= 100.0; b.tail[k] *= 100.0; } }
+    j.ground_z = j.ground_z.map(|g| g * 100.0);
+    let src = example("feral_roar.jm");
+    let run = |r: rig::Rig| { let prof = rig::auto_map(&r); let s = Solver::new(r, &prof).unwrap(); let c = build(&s, &src); (checks::analyse(&s, &c, None, "t"), s.export(&c), prof) };
+    let (rm, cm_clip_m, _) = run(m_rig);
+    for (label, jj) in [("guessed", j.clone()), ("stated", rig::RigJson { unit_m: Some(0.01), ..j.clone() })] {
+        let r = rig::Rig::from_json(&jj).unwrap();
+        assert!((r.unit - 0.01).abs() < 1e-12, "{label}: unit {}", r.unit);
+        assert!(r.height > 1.0 && r.height < 3.0, "{label}: height {} should be in metres", r.height);
+        let (rc, clip, prof) = run(r);
+        if label == "guessed" { assert!(prof.warnings.iter().any(|w| w.contains("centimetres")), "{label}: no unit warning: {:?}", prof.warnings); }
+        else { assert!(!prof.warnings.iter().any(|w| w.contains("centimetres")), "{label}: stated unit still warned"); }
+        // every metre figure in the report matches the metre rig
+        for (a, b) in rc["checks"]["foot_slide_m"].as_array().unwrap().iter().zip(rm["checks"]["foot_slide_m"].as_array().unwrap()) {
+            assert!((a["max"].as_f64().unwrap() - b["max"].as_f64().unwrap()).abs() < 1e-3, "{label}: slide {a} vs {b}");
+        }
+        assert_eq!(rc["checks"]["contact_gaps"], rm["checks"]["contact_gaps"], "{label}: contact gaps differ");
+        assert_eq!(rc["checks"]["self_hits"].as_array().unwrap().len(), rm["checks"]["self_hits"].as_array().unwrap().len(), "{label}: self hits differ");
+        // the clip goes back in centimetres: rotations equal, root location and verify points x100
+        assert_eq!(clip["unit_m"].as_f64(), Some(0.01));
+        let tm = cm_clip_m["tracks"].as_array().unwrap();
+        for (a, b) in clip["tracks"].as_array().unwrap().iter().zip(tm) {
+            assert_eq!(a["rot"], b["rot"], "{label}: rotations differ on {}", a["bone"]);
+            if let (Some(la), Some(lb)) = (a["loc"].as_array(), b["loc"].as_array()) {
+                for (x, y) in la.iter().zip(lb) { for k in 0..3 { assert!((x[k].as_f64().unwrap() - 100.0 * y[k].as_f64().unwrap()).abs() < 1e-3, "{label}: loc {x} vs {y}"); } }
+            }
+        }
+        for (bone, pts) in clip["verify"]["heads"].as_object().unwrap() {
+            let pm = &cm_clip_m["verify"]["heads"][bone];
+            for (x, y) in pts.as_array().unwrap().iter().zip(pm.as_array().unwrap()) { for k in 0..3 { assert!((x[k].as_f64().unwrap() - 100.0 * y[k].as_f64().unwrap()).abs() < 1e-3, "{label}: verify {bone} {x} vs {y}"); } }
+        }
+    }
+    // a metre rig is left alone
+    assert_eq!(rig::Rig::from_json(&serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap()).unwrap().unit, 1.0);
+}
+
+/// A stomp: `peak` moves the top of a step's arc late in the range, and the drop after it speeds up
+/// like a fall, so the foot rises slowly, hangs, and hits the floor fast.
+#[test]
+fn step_peak_gives_a_slow_lift_and_a_fast_slam() {
+    let s = solver("xbot");
+    let src = |opt: &str| format!("clip stomp fps 30 len 2s\ncontact foot.L 0s..2s rest\ncontact foot.R 0s..0.5s rest\nstep foot.R 0.5s..1.5s by (0 0) lift 0.2{opt}\ncontact foot.R 1.5s..2s");
+    let h = s.rig.height;
+    let z = |c: &Compiled, f: usize| pos(&s, c, f, "foot.R").z;
+    for (opt, want_top) in [("", 30usize), (" peak 0.8", 39)] {
+        let c = build(&s, &src(opt));
+        let top = (15..=45).max_by(|a, b| z(&c, *a).partial_cmp(&z(&c, *b)).unwrap()).unwrap();
+        assert!((top as i64 - want_top as i64).abs() <= 1, "{opt:?}: top of the arc at f{top}, want about f{want_top}");
+        assert!(z(&c, top) > z(&c, 15) + 0.18 * h, "{opt:?}: the foot should lift about 0.2 of height");
+    }
+    let c = build(&s, &src(" peak 0.8"));
+    let up = z(&c, 16) - z(&c, 15);
+    let down = z(&c, 44) - z(&c, 45);
+    assert!(down > 2.0 * up, "the last frame of the drop ({down:.4}) should be much faster than the first of the lift ({up:.4})");
+    let r = checks::analyse(&s, &c, None, "test");
+    for sl in r["checks"]["foot_slide_m"].as_array().unwrap() { assert!(sl["max"].as_f64().unwrap() < 0.002, "slide {sl}"); }
+    assert!(lang::parse("clip t fps 30 len 1s\nstep foot.R 0s..1s by (0 0) peak 1.2").is_err(), "peak must be inside the range");
+}
+
+/// The report says when planted legs are folded short of standing, so a script that drops only the
+/// hips (the hind legs crouch, the front ones don't) is caught from numbers, not only from a render.
+#[test]
+fn report_flags_legs_folded_into_a_crouch() {
+    let s = solver("demo_wolf");
+    let base = "clip c fps 30 len 2s base tpose\ncontact chain:fore.L 0s..2s rest\ncontact chain:fore.R 0s..2s rest\ncontact chain:rear.L 0s..2s rest\ncontact chain:rear.R 0s..2s rest\n";
+    let stand = build(&s, &format!("{base}at 1s {{ chain:tail bend 10 }}"));
+    let r = checks::analyse(&s, &stand, None, "t");
+    assert!(r["checks"]["crouch"].as_array().unwrap().is_empty(), "standing legs flagged: {}", r["checks"]["crouch"]);
+    assert!(checks::text(&r).contains("crouch: none"), "{}", checks::text(&r));
+    let c = build(&s, &format!("{base}at 1s {{ root up -0.12 }}"));
+    let r = checks::analyse(&s, &c, None, "t");
+    let cr = r["checks"]["crouch"].as_array().unwrap();
+    let rear = cr.iter().find(|x| x["effector"] == "chain:rear.L").expect("the rear legs fold");
+    assert!(rear["min_pct"].as_f64().unwrap() < 85.0 && (rear["frame"].as_i64().unwrap() - 30).abs() <= 1, "{rear}");
+    assert!(checks::text(&r).contains("chain:rear.L"), "{}", checks::text(&r));
+    // a foot in the air during a step is not a crouch
+    let s = solver("xbot");
+    let c = build(&s, "clip st fps 30 len 2s\ncontact foot.L 0s..2s rest\ncontact foot.R 0s..0.5s rest\nstep foot.R 0.5s..1.5s by (0 0) lift 0.25 peak 0.7\ncontact foot.R 1.5s..2s");
+    let r = checks::analyse(&s, &c, None, "t");
+    assert!(r["checks"]["crouch"].as_array().unwrap().is_empty(), "a lifted foot was flagged: {}", r["checks"]["crouch"]);
+}
+
+/// Regression (wolf leap): a paw that lands from the air is pinned where it comes down, flat on the
+/// floor. The pin used to keep the paw's mid-air pitch, so the wrist was driven under the floor.
+#[test]
+fn a_creature_paw_landing_from_the_air_is_planted_flat() {
+    let s = solver("demo_wolf");
+    let c = build(&s, "clip leap fps 30 len 2s base tpose\n\
+        contact chain:rear.L 0s..2s rest\ncontact chain:rear.R 0s..2s rest\n\
+        contact chain:fore.L 0s..0.4s rest\ncontact chain:fore.L 1.0s..2s\ncontact chain:fore.R 0s..0.4s rest\ncontact chain:fore.R 1.0s..2s\n\
+        at 0.4s { root up 0 }\nat 0.7s { root up 0.12; chain:fore.L[1] bend 60; chain:fore.L[2] bend -30; chain:fore.R[1] bend 60; chain:fore.R[2] bend -30; bone:body_base bend -15 }\nat 1.0s { root up 0.04; chain:fore.L[1] bend 50; chain:fore.L[2] bend -30; chain:fore.R[1] bend 50; chain:fore.R[2] bend -30; bone:body_base bend -12 }\nat 1.3s { root up 0; chain:fore.L[1] bend 0; chain:fore.L[2] bend 0; chain:fore.R[1] bend 0; chain:fore.R[2] bend 0; bone:body_base bend 0 }");
+    let paw = s.rig.bones.iter().position(|b| b.name == "fore_paw_l").unwrap();
+    let rest = &s.rig.bones[paw];
+    for f in [36, 45, 59] {
+        let head = c.frames[f].heads[paw];
+        assert!((head.z - rest.head.z).abs() < 0.01, "f{f}: paw base at z {:.3}, rest {:.3}", head.z, rest.head.z);
+    }
+    // from touchdown on, neither end of the paw is under the floor
+    for f in 33..60 {
+        let tip = c.frames[f].heads[paw] + c.frames[f].w[paw] * (rest.tail - rest.head);
+        assert!(tip.z > -0.005 && c.frames[f].heads[paw].z > -0.005, "f{f}: paw under the floor, tip z {:.3}", tip.z);
+    }
+    // one bone of a chain on both sides: chain:fore.*[1] is the same as writing .L and .R
+    let a = build(&s, "clip t fps 30 len 1s base tpose\nat 0.5s { chain:fore.*[1] bend 30 }");
+    let b = build(&s, "clip t fps 30 len 1s base tpose\nat 0.5s { chain:fore.L[1] bend 30; chain:fore.R[1] bend 30 }");
+    for (x, y) in a.frames[15].heads.iter().zip(&b.frames[15].heads) { assert!((*x - *y).length() < 1e-9); }
+}
+
+/// Walk the top-level and nested MP4 boxes; returns (path, body) for every box found.
+fn mp4_boxes(b: &[u8], prefix: &str, out: &mut Vec<(String, Vec<u8>)>) {
+    let mut i = 0;
+    while i + 8 <= b.len() {
+        let size = u32::from_be_bytes(b[i..i + 4].try_into().unwrap()) as usize;
+        assert!(size >= 8 && i + size <= b.len(), "bad box size {size} at {i} under '{prefix}'");
+        let kind = String::from_utf8_lossy(&b[i + 4..i + 8]).to_string();
+        let body = &b[i + 8..i + size];
+        let path = format!("{prefix}/{kind}");
+        out.push((path.clone(), body.to_vec()));
+        match kind.as_str() {
+            "moov" | "trak" | "mdia" | "minf" | "stbl" | "dinf" => mp4_boxes(body, &path, out),
+            "stsd" => mp4_boxes(&body[8..], &path, out),
+            "avc1" => mp4_boxes(&body[78..], &path, out),
+            _ => {}
+        }
+        i += size;
+    }
+}
+
+/// Decode every sample of our MP4 with OpenH264 and return the frames as RGB8.
+fn mp4_decode(mp4: &[u8]) -> (usize, usize, Vec<Vec<u8>>) {
+    let mut bx = vec![];
+    mp4_boxes(mp4, "", &mut bx);
+    let get = |p: &str| bx.iter().find(|x| x.0 == p).unwrap_or_else(|| panic!("no box {p}")).1.clone();
+    let avcc = get("/moov/trak/mdia/minf/stbl/stsd/avc1/avcC");
+    let sps_len = u16::from_be_bytes([avcc[6], avcc[7]]) as usize;
+    let sps = &avcc[8..8 + sps_len];
+    let pps_len = u16::from_be_bytes([avcc[9 + sps_len], avcc[10 + sps_len]]) as usize;
+    let pps = &avcc[11 + sps_len..11 + sps_len + pps_len];
+    let stsz = get("/moov/trak/mdia/minf/stbl/stsz");
+    let n = u32::from_be_bytes(stsz[8..12].try_into().unwrap()) as usize;
+    let sizes: Vec<usize> = (0..n).map(|i| u32::from_be_bytes(stsz[12 + i * 4..16 + i * 4].try_into().unwrap()) as usize).collect();
+    let stco = get("/moov/trak/mdia/minf/stbl/stco");
+    let mut off = u32::from_be_bytes(stco[8..12].try_into().unwrap()) as usize;
+    assert_eq!(&mp4[off - 4..off], b"mdat", "chunk offset does not point at the mdat payload");
+    let mut dec = openh264::decoder::Decoder::new().unwrap();
+    let mut frames = vec![];
+    let (mut w, mut h) = (0, 0);
+    for (i, sz) in sizes.iter().enumerate() {
+        let mut annexb = vec![];
+        if i == 0 { for p in [sps, pps] { annexb.extend_from_slice(&[0, 0, 0, 1]); annexb.extend_from_slice(p); } }
+        let mut j = off;
+        while j < off + sz { let l = u32::from_be_bytes(mp4[j..j + 4].try_into().unwrap()) as usize; annexb.extend_from_slice(&[0, 0, 0, 1]); annexb.extend_from_slice(&mp4[j + 4..j + 4 + l]); j += 4 + l; }
+        assert_eq!(j, off + sz, "sample {i} NAL lengths do not add up");
+        off += sz;
+        if let Some(yuv) = dec.decode(&annexb).unwrap() {
+            use openh264::formats::YUVSource;
+            (w, h) = yuv.dimensions();
+            let mut rgb = vec![0; w * h * 3];
+            yuv.write_rgb8(&mut rgb);
+            frames.push(rgb);
+        }
+    }
+    for yuv in dec.flush_remaining().unwrap() { use openh264::formats::YUVSource; let mut rgb = vec![0; w * h * 3]; yuv.write_rgb8(&mut rgb); frames.push(rgb); }
+    (w, h, frames)
+}
+
+#[test]
+fn mp4_preview_is_a_valid_playable_file() {
+    let s = solver("demo_wolf");
+    let c = build(&s, &example("creature_roar.jm"));
+    let views = vec!["front".to_string(), "side".to_string()];
+    let frames: Vec<usize> = (0..c.frames.len()).step_by(4).collect();
+    let (mp4, info) = crate::render::video(&s, &c, &crate::render::VideoOptions { frames: &frames, views: &views, size: 96, mesh: None, follow: false, fps: c.fps / 4.0 }).unwrap();
+    assert_eq!((info.width, info.height, info.frames), (192, 96, frames.len()));
+    let mut bx = vec![];
+    mp4_boxes(&mp4, "", &mut bx);
+    let names: Vec<&str> = bx.iter().map(|x| x.0.as_str()).collect();
+    for want in ["/ftyp", "/moov/mvhd", "/moov/trak/tkhd", "/moov/trak/mdia/mdhd", "/moov/trak/mdia/hdlr", "/moov/trak/mdia/minf/stbl/stts", "/moov/trak/mdia/minf/stbl/stss", "/mdat"] {
+        assert!(names.contains(&want), "missing {want}: {names:?}");
+    }
+    // duration = frames / fps, in the media timescale
+    let mdhd = &bx.iter().find(|x| x.0 == "/moov/trak/mdia/mdhd").unwrap().1;
+    let (ts, dur) = (u32::from_be_bytes(mdhd[12..16].try_into().unwrap()) as f64, u32::from_be_bytes(mdhd[16..20].try_into().unwrap()) as f64);
+    assert!((dur / ts - frames.len() as f64 / (c.fps / 4.0)).abs() < 1e-3, "duration {} s", dur / ts);
+    // first sample is a sync sample
+    let stss = &bx.iter().find(|x| x.0 == "/moov/trak/mdia/minf/stbl/stss").unwrap().1;
+    assert_eq!(u32::from_be_bytes(stss[8..12].try_into().unwrap()), 1);
+    // every frame decodes, at the right size, and shows the light background and a body
+    let (w, h, dec) = mp4_decode(&mp4);
+    assert_eq!((w, h, dec.len()), (192, 96, frames.len()));
+    let corner = &dec[0][(90 * w + 100) * 3..(90 * w + 100) * 3 + 3];
+    assert!(corner.iter().all(|&v| v > 200), "background is {corner:?}");
+    assert!(dec[0].chunks(3).filter(|p| p[0] < 170).count() > 100, "no body drawn");
+    // and the motion is in the video: the first and the middle frame differ
+    let diff: usize = dec[0].iter().zip(&dec[dec.len() / 2]).filter(|(a, b)| (**a as i32 - **b as i32).abs() > 40).count();
+    assert!(diff > 200, "first and middle frames are nearly identical ({diff} px differ)");
+}
+
+#[test]
+fn mp4_follow_camera_keeps_a_travelling_body_in_frame() {
+    let s = solver("xbot");
+    let c = build(&s, "clip walk fps 30 len 2s base stand\nat 2s { root x 3 }");
+    let views = vec!["front".to_string()];
+    let frames = vec![0, c.frames.len() - 1];
+    let centroid = |follow: bool| -> (f64, f64) {
+        let (mp4, _) = crate::render::video(&s, &c, &crate::render::VideoOptions { frames: &frames, views: &views, size: 128, mesh: None, follow, fps: 30.0 }).unwrap();
+        let (w, _, dec) = mp4_decode(&mp4);
+        let cx = |rgb: &[u8]| { let (mut sx, mut n) = (0.0, 0.0); for (i, p) in rgb.chunks(3).enumerate() { if p[0] < 170 || p[2] < 170 { sx += (i % w) as f64; n += 1.0; } } sx / n };
+        (cx(&dec[0]), cx(&dec[1]))
+    };
+    let (a, b) = centroid(false);
+    assert!((a - b).abs() > 30.0, "fixed camera: body should cross the frame ({a} -> {b})");
+    let (a, b) = centroid(true);
+    assert!((a - b).abs() < 6.0, "follow camera: body should stay put ({a} -> {b})");
+}
+
+#[test]
+fn physics_flight_falls_under_gravity_and_stays_finite() {
+    // The physics pass must give a ballistic flight: with every paw off the floor nothing but gravity
+    // acts on the body, so the root's vertical acceleration averages about -9.81 m/s^2 (the root is
+    // not the centre of mass, so single frames vary). Keyed easing gives whatever the curve says.
+    let s = solver("demo_wolf");
+    let mut src = String::from("clip hop fps 30 len 2s base tpose\n");
+    for leg in ["fore.L", "fore.R", "rear.L", "rear.R"] { src += &format!("contact chain:{leg} 0s..0.5s rest\ncontact chain:{leg} 1.1s..2s\n"); }
+    src += "at 0.3s { root up -0.05 }\nat 0.5s { root up 0.0 fwd 0.1 }\nat 0.8s { root up 0.2 fwd 0.4 }\nat 1.1s { root up 0.0 fwd 0.7 }\nat 2s { root up 0.0 fwd 0.7 }\n";
+    let keyed = build(&s, &src);
+    let phys = build(&s, &(src.clone() + "physics\n"));
+    assert!(keyed.physics.is_none());
+    let summary = phys.physics.clone().expect("physics summary");
+    assert!(summary.contains("flight"), "no flight found: {summary}");
+    for f in &phys.frames { for p in &f.heads { assert!(p.is_finite() && p.length() < 50.0, "physics blew up: {p:?} ({summary})"); } }
+    let r = s.root_bone.unwrap();
+    let z: Vec<f64> = phys.frames.iter().map(|f| f.heads[r].z).collect();
+    // frames 0.57s..0.77s: after take-off (0.5s) and before this hop's touchdown (0.82s)
+    let acc: Vec<f64> = (17..23).map(|i| (z[i + 1] - 2.0 * z[i] + z[i - 1]) * 900.0).collect();
+    let mean = acc.iter().sum::<f64>() / acc.len() as f64;
+    assert!((mean + 9.81).abs() < 3.0, "flight is not ballistic: mean vertical acceleration {mean:.2} m/s^2 ({acc:?}); {summary}");
+    // and it really left the floor
+    assert!(z[17..23].iter().cloned().fold(f64::MIN, f64::max) > z[0] + 0.03, "the body never left the floor: {summary}");
+}
+
+#[test]
+fn physics_options_are_checked() {
+    let s = solver("demo_wolf");
+    let bad = |src: &str| { let st: Vec<Stmt> = match lang::parse(src) { Ok(v) => v.into_iter().map(|x| x.0).collect(), Err(_) => return true }; s.compile(&st).is_err() };
+    assert!(bad("clip a fps 30 len 1s\nphysics mass -3"));
+    assert!(bad("clip a fps 30 len 1s\nphysics helper 2"));
+    assert!(bad("clip a fps 30 len 1s\nphysics wobble 3"));
+    assert!(!bad("clip a fps 30 len 1s base tpose\nphysics mass 40 stiff 8 loose 2 helper 1"));
+}
+
+// ---- limbs, phases, recipes, plausibility checks ----
+
+fn com_z(s: &Solver, c: &Compiled) -> Vec<f64> {
+    let w = checks::com_weights(s);
+    c.frames.iter().map(|f| checks::com_at(s, &f.heads, &f.w, &w).z).collect()
+}
+
+#[test]
+fn limbs_are_found_and_fold_the_way_the_rest_pose_zigzags() {
+    let s = solver("demo_wolf");
+    let names: Vec<&str> = s.limbs.iter().map(|l| l.name.as_str()).collect();
+    for n in ["chain:fore.L", "chain:fore.R", "chain:rear.L", "chain:rear.R"] { assert!(names.contains(&n), "{n} not found in {names:?}"); }
+    let fore = crate::limbs::select(&s.limbs, "fore").unwrap();
+    assert_eq!(fore.len(), 2, "fore legs: {names:?}");
+    for &i in &fore { assert!(matches!(s.limbs[i].kind, crate::limbs::LimbKind::Leg) && s.limbs[i].fore, "{}", s.limbs[i].name); }
+    // middle joints alternate: a leg folds like a Z
+    for l in s.limbs.iter().filter(|l| matches!(l.kind, crate::limbs::LimbKind::Leg)) {
+        let signs: Vec<f64> = l.joints.iter().filter(|j| !j.end).map(|j| j.sign).collect();
+        for w in signs.windows(2) { assert!(w[0] * w[1] < 0.0, "{}: joints do not alternate {signs:?}", l.name); }
+    }
+    assert!(crate::limbs::select(&s.limbs, "wings").is_err(), "an unknown group must be an error");
+    // humanoid: feet and hands
+    let h = solver("xbot");
+    let hn: Vec<&str> = h.limbs.iter().map(|l| l.name.as_str()).collect();
+    for n in ["foot.L", "foot.R", "hand.L", "hand.R"] { assert!(hn.contains(&n), "{n} missing in {hn:?}"); }
+}
+
+#[test]
+fn tuck_folds_a_leg_and_the_tip_comes_up_without_bending_backward() {
+    let s = solver("demo_wolf");
+    let base = "clip t fps 30 len 2s base tpose\nlimb hind plant 0s..2s rest\n";
+    let c = build(&s, &format!("{base}limb fore tuck 0.6s..1.4s"));
+    let i = crate::limbs::select(&s.limbs, "fore.L").unwrap()[0];
+    let l = &s.limbs[i];
+    let root = s.driven[l.bones[0]].bone;
+    let tip = s.driven[*l.bones.last().unwrap()].bone;
+    let d = |f: usize| (c.frames[f].heads[tip] - c.frames[f].heads[root]).length();
+    assert!(d(30) < 0.8 * d(0), "tuck did not fold the leg: {:.3} vs {:.3}", d(30), d(0));
+    assert!(c.frames[30].heads[tip].z > c.frames[0].heads[tip].z + 0.02, "the paw did not come up");
+    let r = checks::analyse(&s, &c, None, "t");
+    let lims = r["checks"]["joint_limits"].as_array().unwrap();
+    assert!(lims.iter().all(|x| x["dof"] != "backward(solved)"), "tuck bent a joint backward: {lims:?}");
+}
+
+#[test]
+fn flight_phase_is_ballistic_and_keyed_hop_is_flagged() {
+    let s = solver("demo_wolf");
+    let mut src = String::from("clip hop fps 30 len 2s base tpose\nlimb legs plant 0s..0.5s rest\nlimb legs plant 1.0s..2s\n");
+    src += "at 0.3s { root up -0.05 }\nat 0.5s { root up 0 fwd 0.1 }\nat 0.75s { root up 0.2 fwd 0.4 }\nat 1.0s { root up 0 fwd 0.7 }\nat 2s { root up 0 fwd 0.7 }\nlimb legs tuck 0.55s..0.95s\n";
+    let keyed = build(&s, &src);
+    let flown = build(&s, &(src.clone() + "phase flight 0.5s..1.0s\n"));
+    let z = com_z(&s, &flown);
+    let acc: Vec<f64> = (17..28).map(|i| (z[i + 1] - 2.0 * z[i] + z[i - 1]) * 900.0).collect();
+    let mean = acc.iter().sum::<f64>() / acc.len() as f64;
+    assert!((mean + 9.81).abs() < 1.0, "flight COM is not ballistic: {mean:.2} m/s^2 {acc:?}");
+    let rk = checks::text(&checks::analyse(&s, &keyed, None, "t"));
+    assert!(rk.contains("not ballistic") || rk.contains("stall"), "a keyed hop was not flagged:\n{rk}");
+}
+
+#[test]
+fn balance_keeps_the_weight_over_the_feet_on_one_leg() {
+    let s = solver("xbot");
+    let src = "clip b fps 30 len 2s\nlimb foot.L plant 0s..2s rest\nlimb foot.R plant 0s..0.4s rest\nlimb foot.R free 0.5s..1.5s fold 0.6 aim (0 0.6 -1)\nlimb foot.R plant 1.6s..2s rest\n";
+    let margin = |c: &Compiled| checks::analyse(&s, c, None, "t")["checks"]["com_margin_m"]["min"].as_f64().unwrap();
+    let off = build(&s, src);
+    let on = build(&s, &format!("{src}balance 0s..2s\n"));
+    assert!(margin(&on) > margin(&off) + 0.02, "balance did not help: {:.3} -> {:.3}", margin(&off), margin(&on));
+    assert!(margin(&on) > -0.03, "still well outside support: {:.3}", margin(&on));
+    assert!(on.warnings.iter().any(|w| w.starts_with("balance:")), "{:?}", on.warnings);
+}
+
+#[test]
+fn recipes_expand_parse_and_compile_on_both_body_types() {
+    let s = solver("demo_wolf");
+    let c = build(&s, "clip l fps 30 len 2.4s base tpose\nleap 0.7s\n");
+    assert!(c.phases.iter().any(|p| p.0 == "flight"), "{:?}", c.phases);
+    let r = checks::analyse(&s, &c, None, "t");
+    let txt = checks::text(&r);
+    // In the air the limb states pose the legs and must stay in range. On the ground (crouch, absorb)
+    // the planted legs are solved by the shape-keeping IK, which on this demo rig pushes the first
+    // joints past the guessed ranges; the report flags that and it is logged in SHORTCUTS.md (L-thread).
+    let fl = c.phases.iter().find(|p| p.0 == "flight").unwrap();
+    for x in r["checks"]["joint_limits"].as_array().unwrap() {
+        let f = x["frame"].as_u64().unwrap() as usize;
+        assert!(f < fl.1 || f > fl.2, "a joint went out of range in the air: {x}\n{txt}");
+    }
+    assert!(txt.contains("air f") && !txt.contains("not ballistic"), "leap flight not ballistic:\n{txt}");
+    let c = build(&s, "clip p fps 30 len 3s base tpose\npounce 0.9s miss\nshakeoff 2.2s..2.8s\n");
+    assert!(c.frames.iter().all(|f| f.heads.iter().all(|p| p.is_finite())));
+    // expansion is plain statements that parse back
+    let st: Vec<Stmt> = lang::parse("clip l fps 30 len 2.4s base tpose\nleap 0.7s dist 1.2 rise 0.2").unwrap().into_iter().map(|x| x.0).collect();
+    let lines = crate::recipes::expand(&s, &st[1], 2.4, 30.0).unwrap();
+    assert!(lines.iter().any(|l| l.starts_with("phase flight")), "{lines:?}");
+    let body: String = lines.iter().filter(|l| !l.starts_with('#')).cloned().collect::<Vec<_>>().join("\n");
+    lang::parse(&format!("clip l fps 30 len 2.4s base tpose\n{body}")).unwrap();
+    // a humanoid can jump too, and a recipe that would start before 0 is an error
+    let h = solver("xbot");
+    build(&h, "clip j fps 30 len 2.4s\nleap 0.7s\n");
+    let st: Vec<Stmt> = lang::parse("clip j fps 30 len 2s\nleap 0.1s").unwrap().into_iter().map(|x| x.0).collect();
+    assert!(h.compile(&st).is_err(), "a leap with no room for anticipation should be refused");
 }

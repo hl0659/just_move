@@ -76,6 +76,33 @@ def frame_matrix(arm):
     return arm.matrix_world.copy()
 
 
+# Same rule as the core (core/src/rig.rs CM_GUESS_HEIGHT): a skeleton taller than this many
+# scene units, in a scene that states no unit scale, is taken to be in centimetres.
+CM_GUESS_HEIGHT = 20.0
+
+
+def stated_unit(arm=None):
+    """Metres per Blender unit if the scene says so (Scene > Units > Unit Scale), else None."""
+    us = bpy.context.scene.unit_settings
+    if us.system != 'NONE' and abs(us.scale_length - 1.0) > 1e-9 and us.scale_length > 0:
+        return float(us.scale_length)
+    return None
+
+
+def metres_per_unit(arm):
+    """Metres per world unit for this armature: the scene's unit scale when set, else a guess
+    from the skeleton's height (centimetre rigs are ~100-250 units tall)."""
+    u = stated_unit(arm)
+    if u is not None:
+        return u
+    mw = arm.matrix_world
+    # heads only: imported tails are often junk (glTF tails can be metres long)
+    zs = [(mw @ b.head_local).z for b in arm.data.bones]
+    if zs and max(zs) - min(zs) > CM_GUESS_HEIGHT:
+        return 0.01
+    return 1.0
+
+
 def uniform_scale(arm):
     s = arm.matrix_world.to_scale()
     return (abs(s.x) + abs(s.y) + abs(s.z)) / 3.0, max(s) - min(s) > 1e-4 * max(abs(max(s)), 1e-9)
@@ -135,7 +162,7 @@ def describe(arm):
             for c in m.bound_box:
                 zs.append((m.matrix_world @ Vector(c)).z)
         lo, hi = min(zs), max(zs)
-    return {
+    desc = {
         "format": "jm.rig/1",
         "name": arm.name,
         "ground_z": 0.0,
@@ -152,6 +179,11 @@ def describe(arm):
             "warnings": warnings,
         },
     }
+    # (v1.3) only when the scene states it; otherwise the core guesses from the height
+    unit = stated_unit(arm)
+    if unit is not None:
+        desc["unit_m"] = unit
+    return desc
 
 
 def build(desc, name=None):
