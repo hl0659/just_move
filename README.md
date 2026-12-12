@@ -186,7 +186,7 @@ only the binary and `jm help` and made 8 to 12 tool calls. Almost all of that is
   Rigify, measured by the bridge.
 - **Cold tests:** two fresh models each wrote a motion from the help text alone
   ([examples/cold_tests](examples/cold_tests)).
-- `cargo test` in `core/` runs 17 tests. `python blender/tests/run_tests.py` runs the bridge on all rigs.
+- `cargo test` in `core/` runs 33 tests (about 1.5 minutes from clean; dependencies are built optimised even in debug). `python blender/tests/run_tests.py` runs the bridge on all rigs.
 
 ## Honest limits
 

@@ -21,7 +21,7 @@ Command line form: `jm COMMAND -s SESSION [main argument] [--option value]`, for
    lean and which pins are active, as numbers. `show` prints the numbered script; with the `#N `
    numbers removed it is a valid script file.
    **Look at it:** `render` draws a shaded contact sheet with no Blender in about 0.2 s: one column
-   per time, one row per view, labelled with frame and time, left side blue and right side red on
+   per time, one row per view, labelled with frame and time, left side red and right side blue on
    the mannequin. `render --times 0s,0.6s,1.1s --views front,side,three_quarter --size 256 --out x.png`
    (views: front, back, side, side_r, three_quarter, top). It draws a capsule mannequin unless
    `host_mesh` has fetched the rig's real mesh once, then it draws the real character.
@@ -29,7 +29,8 @@ Command line form: `jm COMMAND -s SESSION [main argument] [--option value]`, for
    **Show the person:** `video` writes an MP4 of the whole clip (same renderer, every frame, views
    side by side, real-time playback) for the user to watch; `video --follow` keeps a travelling body
    centred, `--from 0.5s --to 2s` and `--every 2` shorten it, `--open` starts their video player.
-   `host_video` does the same with Blender on the real character, after `host_apply`. You cannot
+   `host_video` has Blender render the real character instead (clay, one fixed framing, default views
+   three_quarter and side, same `--from`, `--to`, `--every`, `--open`); run `host_apply` first. You cannot
    watch an MP4 yourself: use `render` for your own checks and hand the video to the person.
 5. `checkpoint NAME` before experiments, `rollback NAME` to return.
 6. **Before a person sees it, run the critic.** `critique "what the user asked for, in their words"`

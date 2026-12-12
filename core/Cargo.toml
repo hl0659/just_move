@@ -19,3 +19,8 @@ rapier3d-f64 = "0.36"
 
 [profile.release]
 opt-level = 3
+
+# Dependencies (rapier3d physics, OpenH264) are built optimised even in debug, so plain `cargo test`
+# finishes: unoptimised rapier made the physics tests run for over 10 minutes.
+[profile.dev.package."*"]
+opt-level = 3
