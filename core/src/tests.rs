@@ -746,3 +746,38 @@ fn mp4_follow_camera_keeps_a_travelling_body_in_frame() {
     let (a, b) = centroid(true);
     assert!((a - b).abs() < 6.0, "follow camera: body should stay put ({a} -> {b})");
 }
+
+#[test]
+fn physics_flight_falls_under_gravity_and_stays_finite() {
+    // The physics pass must give a ballistic flight: with every paw off the floor nothing but gravity
+    // acts on the body, so the root's vertical acceleration averages about -9.81 m/s^2 (the root is
+    // not the centre of mass, so single frames vary). Keyed easing gives whatever the curve says.
+    let s = solver("demo_wolf");
+    let mut src = String::from("clip hop fps 30 len 2s base tpose\n");
+    for leg in ["fore.L", "fore.R", "rear.L", "rear.R"] { src += &format!("contact chain:{leg} 0s..0.5s rest\ncontact chain:{leg} 1.1s..2s\n"); }
+    src += "at 0.3s { root up -0.05 }\nat 0.5s { root up 0.0 fwd 0.1 }\nat 0.8s { root up 0.2 fwd 0.4 }\nat 1.1s { root up 0.0 fwd 0.7 }\nat 2s { root up 0.0 fwd 0.7 }\n";
+    let keyed = build(&s, &src);
+    let phys = build(&s, &(src.clone() + "physics\n"));
+    assert!(keyed.physics.is_none());
+    let summary = phys.physics.clone().expect("physics summary");
+    assert!(summary.contains("flight"), "no flight found: {summary}");
+    for f in &phys.frames { for p in &f.heads { assert!(p.is_finite() && p.length() < 50.0, "physics blew up: {p:?} ({summary})"); } }
+    let r = s.root_bone.unwrap();
+    let z: Vec<f64> = phys.frames.iter().map(|f| f.heads[r].z).collect();
+    // frames 0.57s..0.77s: after take-off (0.5s) and before this hop's touchdown (0.82s)
+    let acc: Vec<f64> = (17..23).map(|i| (z[i + 1] - 2.0 * z[i] + z[i - 1]) * 900.0).collect();
+    let mean = acc.iter().sum::<f64>() / acc.len() as f64;
+    assert!((mean + 9.81).abs() < 3.0, "flight is not ballistic: mean vertical acceleration {mean:.2} m/s^2 ({acc:?}); {summary}");
+    // and it really left the floor
+    assert!(z[17..23].iter().cloned().fold(f64::MIN, f64::max) > z[0] + 0.03, "the body never left the floor: {summary}");
+}
+
+#[test]
+fn physics_options_are_checked() {
+    let s = solver("demo_wolf");
+    let bad = |src: &str| { let st: Vec<Stmt> = match lang::parse(src) { Ok(v) => v.into_iter().map(|x| x.0).collect(), Err(_) => return true }; s.compile(&st).is_err() };
+    assert!(bad("clip a fps 30 len 1s\nphysics mass -3"));
+    assert!(bad("clip a fps 30 len 1s\nphysics helper 2"));
+    assert!(bad("clip a fps 30 len 1s\nphysics wobble 3"));
+    assert!(!bad("clip a fps 30 len 1s base tpose\nphysics mass 40 stiff 8 loose 2 helper 1"));
+}

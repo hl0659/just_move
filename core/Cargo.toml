@@ -15,6 +15,7 @@ serde_json = "1"
 glam = "0.29"
 png = "0.17"
 openh264 = "0.9"
+rapier3d-f64 = "0.36"
 
 [profile.release]
 opt-level = 3

@@ -537,6 +537,8 @@ pub struct Compiled {
     pub contacts: Vec<ContactOut>,
     pub markers: Vec<(usize, String)>,
     pub warnings: Vec<String>,
+    /// One-line physics summary when the script asked for `physics`.
+    pub physics: Option<String>,
 }
 
 fn two_bone(s: DVec3, e: DVec3, h: DVec3, target: DVec3, hint: DVec3) -> (DQuat, DQuat, f64) {
@@ -703,6 +705,7 @@ impl Solver {
                     } else { return Err(ctx(format!("'{sel}' has no value '{dof}'"))); } }
                 }
                 Stmt::Mark { t, name } => markers.push((frame_of(secs(t)), name.clone())),
+                Stmt::Physics { .. } => {}
                 Stmt::Ref { name, path } => {
                     let d = load_ref(&self.ref_dir.join(path)).map_err(ctx)?;
                     for n in &d.notes { warnings.push(format!("ref {name}: {n}")); }
@@ -958,7 +961,13 @@ impl Solver {
         }
         let mut seen = BTreeSet::new();
         warnings.retain(|w| seen.insert(w.clone()));
-        Ok(Compiled { name: name.clone(), fps, frames, chans: series, contacts, markers, warnings })
+        let mut out = Compiled { name: name.clone(), fps, frames, chans: series, contacts, markers, warnings, physics: None };
+        if let Some(Stmt::Physics { mass, stiff, loose, helper }) = stmts.iter().rev().find(|s| matches!(s, Stmt::Physics { .. })) {
+            let r = crate::physics::track(self, &out, crate::physics::Opts { mass: *mass, stiff: *stiff, loose: *loose, helper: *helper })?;
+            out.frames = r.frames;
+            out.physics = Some(r.summary);
+        }
+        Ok(out)
     }
 
     /// Write the compiled motion's joint positions as a jm.ref/1 file. Used to move a motion from

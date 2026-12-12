@@ -41,7 +41,7 @@ feet with `contact` before moving the root, or they will slide.
 ```
 script    = clip { statement }
 clip      = "clip" NAME ["fps" NUM] ["len" TIME] ["base" ("stand" | "tpose")]
-statement = pose | at | contact | step | reach | lag | spring | shake | osc | wave | mark | ref | layer
+statement = pose | at | contact | step | reach | lag | spring | shake | osc | wave | mark | ref | layer | physics
 pose      = "pose" NAME [":" PARENT] "{" { assign (";" | newline) } "}"
 assign    = SELECTOR VALUE NUM { VALUE NUM }
 at        = "at" TIME (NAME | "{" assigns "}") ["ease" EASE] ["overshoot" NUM] ["settle" TIME] ["only" SELECTORS]
@@ -56,6 +56,7 @@ wave      = "wave" CHAIN VALUE ["amp" NUM] ["freq" HZ] ["phase" DEG_PER_BONE] [R
 mark      = "mark" TIME NAME
 ref       = "ref" NAME "from" PATH
 layer     = "layer" NAME RANGE ["from" TIME] ["speed" NUM] ["gain" NUM] ["contacts"]
+physics   = "physics" ["mass" KG] ["stiff" HZ] ["loose" HZ] ["helper" 0..1]
 
 TIME      = NUM "s" | NUM "f"            0.5s, 12f
 RANGE     = TIME ".." TIME               0.9s..2.1s
@@ -120,6 +121,14 @@ Chain bones take their axes from the direction the bone points at rest:
   it to the character's left.
 - `twist` always turns the bone about its own length.
 
+Folding a leg chain: each bone's `bend` is measured from its parent, and "forward" is the character's
+front, so a joint that folds the other way takes the opposite sign. On a dog or wolf foreleg tucked up
+under the chest in a leap, the upper arm swings back, the forearm folds forward and up, and the paw
+curls back: `chain:fore.*[1] bend -35; chain:fore.*[2] bend 110; chain:fore.*[3] bend -120` on a
+four-bone foreleg (checked on one rig; confirm with `look`, which shows the paw's height). Canids do not
+leap with forelegs stretched forward: they tuck them in flight and reach forward and down only just
+before touchdown, while the hind legs drive the push-off and leave the floor last.
+
 Rotation order is fixed per bone: the first value listed in the table row is applied outermost. For the upper arm that makes `raise -80 swing 30` "arm at the side, swung forward 30".
 
 ## Statements
@@ -181,6 +190,20 @@ down the limb adds another delay). **spring** runs the selected joints through a
 (`f` in Hz, `z` damping; lower `z` is looser) for drag and settle. **shake** adds seeded tremor,
 **osc** a sine, **wave** a sine travelling down a chain. All three fade in and out over their range.
 
+**physics** (prototype, creature rigs only tested) turns your keys into *targets*. A simulated body,
+one capsule per bone with ball joints and muscle-like motors, chases your poses under gravity and
+floor contact, and the simulated motion replaces the keyed one. Where every paw is off the floor (between
+`contact` ranges) only gravity acts: the tool works out the take-off speed from where your keys put the
+root at take-off and at the next contact, so the flight is a true arc and the speed carries through.
+After the real touchdown your later keys resume from it (a late landing delays them), and the body keeps
+the spot it landed on. Options: `mass 35` (kg), `stiff 6` (Hz, body joints), `loose 2.5` (Hz, tail and
+ear bones, which then swing and settle), `helper 1` (0 turns the stance helper off). Put it last; one per
+script. Every op re-simulates, about 5 s on a 3.6 s clip, so add it once the keys are blocked.
+Read the `physics:` report line: rise and landing time versus your keys, how far from the keyed spot it
+landed, how hard the helper pushed, and how far the body lagged behind your poses. While a paw is
+planted a helper force on the root still follows your root keys (it stands in for balance control), so
+standing and pushing off are only partly physical. See SHORTCUTS.md, physics section.
+
 **ref / layer** bring in reference motion (`jm.ref/1`, for example from the video tool) for the
 bones it covers; your own values then act as offsets on top of it. `gain 1.3` exaggerates it,
 `contacts` turns the reference's contact intervals into pins.
@@ -214,6 +237,7 @@ warn: none
   frame. Negative means the character would topple there, which is expected mid-step when one foot
   is in the air. Humanoid only; creature rigs print `n/a`.
 - **hits**: body parts passing through each other, from a capsule estimate (humanoid only).
+- **physics**: only with `physics`: see above.
 - **warn**: things that were skipped, such as a bone this rig does not have.
 
 A failed op starts with `ERR`, names the problem, and changes nothing.
