@@ -883,3 +883,65 @@ fn recipes_expand_parse_and_compile_on_both_body_types() {
     let st: Vec<Stmt> = lang::parse("clip j fps 30 len 2s\nleap 0.1s").unwrap().into_iter().map(|x| x.0).collect();
     assert!(h.compile(&st).is_err(), "a leap with no room for anticipation should be refused");
 }
+
+fn chan(s: &Solver, c: &Compiled, canon: &str, dof: &str) -> Vec<f64> {
+    let d = s.canon[canon];
+    c.chans[&(d, s.dof_index(d, dof).unwrap())].clone()
+}
+
+#[test]
+fn curve_rises_holds_and_falls_on_its_own_clock() {
+    let s = solver("demo_mixamo");
+    let c = build(&s, "clip c fps 30 len 2s base stand\nstagger 0s\ncurve head bend 20 0.5s..1.5s rise 0.2s fall 0.4s\ncurve head bend 6 1.2s..1.8s");
+    let h = chan(&s, &c, "head", "bend");
+    assert!(h[12].abs() < 1e-9, "before the curve starts: {}", h[12]);
+    assert!((h[24] - 20.0).abs() < 1e-6, "held at the full amount at 0.8s: {}", h[24]);
+    assert!(h[33] > 6.0 && h[33] < 26.0, "falling while the second curve rises: {}", h[33]);
+    assert!((h[45] - 6.0).abs() < 1e-6, "first curve is gone by 1.5s, second at its peak: {}", h[45]);
+    assert!(h[60].abs() < 1e-9, "back to the pose after 1.8s: {}", h[60]);
+    // a curve that does not fit warns and still fits inside its range
+    let st: Vec<Stmt> = lang::parse("clip c fps 30 len 2s base stand\ncurve head bend 20 0.5s..1s rise 0.4s fall 0.4s").unwrap().into_iter().map(|x| x.0).collect();
+    let c = s.compile(&st).unwrap();
+    assert!(c.warnings.iter().any(|w| w.contains("shortened to fit")), "{:?}", c.warnings);
+    // errors
+    for bad in ["curve head bend 20 1s..0.5s", "curve head nope 20 0s..1s", "curve head bend 20 0s..1s rise 0s", "curve head bend 2m 0s..1s"] {
+        let st: Vec<Stmt> = lang::parse(&format!("clip c fps 30 len 2s base stand\n{bad}")).unwrap().into_iter().map(|x| x.0).collect();
+        assert!(s.compile(&st).is_err(), "should fail: {bad}");
+    }
+}
+
+#[test]
+fn curve_on_a_group_shares_the_amount_like_a_pose() {
+    let s = solver("demo_mixamo");
+    let sum = |c: &Compiled, f: usize| ["spine", "chest", "upper_chest"].iter().filter(|n| s.canon.contains_key(**n)).map(|n| chan(&s, c, n, "bend")[f]).sum::<f64>();
+    let curve = build(&s, "clip c fps 30 len 2s base stand\nstagger 0s\ncurve torso bend 24 0s..2s rise 1s fall 0.5s");
+    let pose = build(&s, "clip c fps 30 len 2s base stand\nstagger 0s\nat 1s { torso bend 24 }\nat 1.5s { torso bend 24 }");
+    assert!((sum(&curve, 39) - sum(&pose, 39)).abs() < 1e-6, "curve {} vs pose {}", sum(&curve, 39), sum(&pose, 39));
+}
+
+#[test]
+fn stagger_delays_joints_further_from_the_root() {
+    let s = solver("demo_mixamo");
+    let src = |st: &str| format!("clip c fps 30 len 2s base stand\n{st}\nat 0s {{ hips bend 0; head bend 0 }}\nat 1s {{ hips bend 10; head bend 20 }}\nat 2s {{ hips bend 10; head bend 20 }}");
+    let on = build(&s, &src(""));
+    let off = build(&s, &src("stagger 0s"));
+    assert!((chan(&s, &off, "head", "bend")[30] - 20.0).abs() < 1e-6);
+    assert!((chan(&s, &on, "hips", "bend")[30] - 10.0).abs() < 1e-6, "hips is the root of the chain: no delay");
+    assert!(chan(&s, &on, "head", "bend")[30] < 19.5, "head arrives later by default: {}", chan(&s, &on, "head", "bend")[30]);
+    // a pose keyed at 0s holds there instead of starting from the base pose
+    let c = build(&s, "clip c fps 30 len 1s base stand\nat 0s { head bend 30 }\nat 1s { head bend 30 }");
+    assert!((chan(&s, &c, "head", "bend")[0] - 30.0).abs() < 1e-6 && (chan(&s, &c, "head", "bend")[2] - 30.0).abs() < 1e-6);
+    let st: Vec<Stmt> = lang::parse("clip c fps 30 len 1s base stand\nstagger 0.5s").unwrap().into_iter().map(|x| x.0).collect();
+    assert!(s.compile(&st).is_err());
+}
+
+#[test]
+fn sync_check_flags_keys_that_stop_every_joint_together() {
+    let s = solver("demo_mixamo");
+    let keys = "at 0s stand\nat 0.6s { torso bend 20; head bend 15; upper_arm raise -30; lower_arm bend 60; upper_leg swing 20 }\nat 1.2s { torso bend -10; head bend -10; upper_arm raise -60; lower_arm bend 20; upper_leg swing -10 }\nat 1.8s { torso bend 20; head bend 15; upper_arm raise -30; lower_arm bend 60; upper_leg swing 20 }\nat 2.4s stand";
+    let sync = |src: &str| { let c = build(&s, src); checks::analyse(&s, &c, None, "test")["checks"]["flow"]["sync_stops"].as_array().unwrap().len() };
+    let together = sync(&format!("clip c fps 30 len 2.4s base stand\nstagger 0s\n{keys}"));
+    assert!(together >= 2, "keyed poses stop together: {together}");
+    let own = sync("clip c fps 30 len 2.4s base stand\nstagger 0s\ncurve torso bend 20 0s..2.2s rise 0.5s fall 0.9s\ncurve head bend 15 0.15s..2.3s rise 0.7s fall 0.6s\ncurve upper_arm raise 40 0.3s..2s rise 0.4s fall 1.1s\ncurve lower_arm bend 40 0.05s..1.7s rise 0.9s fall 0.5s\ncurve upper_leg swing 20 0.2s..2.4s rise 1.1s fall 0.8s");
+    assert!(own < together, "own timing should stop together less: {own} vs {together}");
+}

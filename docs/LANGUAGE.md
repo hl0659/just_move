@@ -178,6 +178,22 @@ pose at 0s) to the next one. To keep something still until 1s and then move it, 
 `at 1.45s alert` ... `at 2.5s alert`. `snap` covers about 97% of the move in the first half of the
 interval and does not overshoot by itself. A key past the end of the clip is accepted with a warning.
 
+**curve** gives one joint value its own timing, added on top of the keys:
+`curve torso bend 24 1.72s..3.5s rise 0.2s out3 fall 1.3s` starts at 0 at 1.72s, reaches +24 after
+`rise` (easing `out3`), holds, and falls back so it is 0 again at 3.5s (falling over `fall`, default
+easing `inout`). Without `rise`/`fall` it is a smooth bump over the range; `hold` keeps the amount to the
+end. Curves on the same value add up. A group selector shares the amount like a pose does (`torso`
+over the spine, `fingers` over the knuckles); root amounts are a share of body height or metres with `m`.
+Why: when every joint arrives at the same key it also stops there, and the body stalls on that frame
+(the robotic look). Give each part its own clock: the hips load, then the knee chambers, then the arms
+counter. Block with poses if you like, then layer curves; or write a whole move in curves on `stand`.
+
+**stagger** (default `stagger 0.02s`): keyed joints arrive later the further they are from the root,
+0.02s per level of the skeleton (the head arrives about 0.12s after the hips, a hand about 0.15s), so
+keyed poses do not start and stop every joint on the same frame. `stagger 0s` turns it off; a `lag` on a
+joint replaces it there. It shifts keys only, not curves, osc, shake or wave. Joints keyed at 0s hold
+that pose until their delay has passed. A key near the end of the clip reaches distal joints after it ends.
+
 **mark** names a moment (`mark 0.98s roar`); markers travel with the clip into Blender.
 
 **contact** pins a foot, hand or chain tip. Where it pins, in order of precedence:
@@ -365,7 +381,9 @@ warn: none
 - **flow**: how the body (its centre of mass) moves. `stall` is a dip in speed in the middle of a move
   (keys easing to a stop: the classic robotic look); `air fA-B` is a stretch with no leg on the floor,
   with how fast it falls (gravity is -9.8 m/s^2) and how its speed changes (a real flight keeps it);
-  `jolt` is a sudden change of speed away from take-off and landing. "smooth" means none of these.
+  `jolt` is a sudden change of speed away from take-off and landing. `sync` lists frames in the middle of the
+  action where most body joints (fingers, eyes and jaw excluded) are still at once: keys arriving
+  together. Give those parts their own timing with `curve`, or raise `stagger`. "smooth" means none of these.
 - **flung**: a limb held straight out while it touches nothing and no limb state says it should (a
   leg flung forward in a leap). Tuck it, swing it or say `reach`.
 - **phases**: the phases, the flight's rise, and an anticipation that moves the same way as the action.

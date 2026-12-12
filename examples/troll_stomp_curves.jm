@@ -1,0 +1,31 @@
+clip big_stomp fps 30 len 4.2s base stand
+contact foot.R 0s..4.2s rest
+contact foot.L 0s..0.9s rest
+step foot.L 0.9s..1.75s by (0 0.03) lift 0.28 peak 0.75
+contact foot.L 1.75s..4.2s
+# weight onto the right leg first; it comes back over the stomping foot as the foot falls
+curve root x -0.09 0.3s..2.4s rise 0.7s fall 0.95s
+curve hips side -8 0.4s..2.5s rise 0.7s fall 0.9s
+curve torso side -10 0.5s..2.6s rise 0.8s fall 0.9s
+# coil down and forward, then up and back for the lift
+curve root up -0.03 0.3s..1.3s rise 0.4s fall 0.6s
+curve torso bend 8 0.35s..1.1s
+curve head bend 10 0.45s..1.4s rise 0.4s fall 0.55s
+curve hips bend -5 0.85s..1.75s rise 0.6s fall 0.2s in
+curve torso bend -10 0.95s..1.78s rise 0.5s fall 0.25s in
+curve head bend -8 1.05s..1.85s rise 0.5s fall 0.25s in
+curve head side 5 1.0s..2.1s
+# arms open for balance on their own clocks
+curve upper_arm.R raise 45 0.5s..2.3s rise 0.85s fall 0.6s
+curve upper_arm.L raise 55 0.6s..2.2s rise 0.8s fall 0.5s in
+curve lower_arm bend 30 0.6s..2.1s
+curve fingers curl 60 0.5s..3.4s rise 0.6s fall 1.0s
+# impact: foot lands 1.75s, the body gives way through it, head and arms follow
+curve root up -0.06 1.68s..3.5s rise 0.2s out3 fall 1.4s
+curve hips bend 10 1.7s..3.3s rise 0.2s out3 fall 1.1s
+curve torso bend 24 1.72s..3.5s rise 0.2s out3 fall 1.3s
+curve head bend 16 1.8s..3.7s rise 0.22s out fall 1.3s
+curve upper_arm swing 25 1.78s..3.7s rise 0.25s out fall 1.2s
+curve lower_arm bend 20 1.85s..3.4s rise 0.2s fall 1.0s
+curve jaw open 28 1.8s..2.9s rise 0.12s out fall 0.6s
+shake torso,head bend amp 3 freq 10 1.75s..2.25s seed 3

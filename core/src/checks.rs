@@ -424,7 +424,39 @@ pub fn analyse(s: &Solver, c: &Compiled, prev: Option<&Compiled>, op: &str) -> V
         if name == "flight" { let z0 = com_path[*a].z; let top = (*a..=*b).map(|f| com_path[f].z).fold(f64::MIN, f64::max); p["rise_m"] = json!(r3(top - z0)); }
         phases.push(p);
     }
+    // sync stops: moments mid-action where most animated joints stand still on the same frame
+    // (every key arriving at once). Measured on the keyed joint values, before IK.
+    let sync: Vec<usize> = {
+        // one vote per body bone (its fastest value); fingers, thumbs, eyes and jaw do not vote, or a
+        // hand's fifteen finger joints would outvote the body
+        let mut per_bone: std::collections::BTreeMap<usize, (Vec<f64>, f64)> = std::collections::BTreeMap::new();
+        for (id, v) in &c.chans {
+            if id.0 == ROOT || v.len() < 3 { continue; }
+            if matches!(s.driven[id.0].kind, Kind::Finger(..) | Kind::Thumb(_) | Kind::Eye | Kind::Jaw) { continue; }
+            // central difference: a joint that stops exactly on a key reads as 0 there
+            let sp: Vec<f64> = (0..v.len()).map(|f| if f == 0 || f + 1 == v.len() { 0.0 } else { (v[f + 1] - v[f - 1]).abs() * 0.5 * c.fps }).collect();
+            let pk = sp.iter().cloned().fold(0.0, f64::max);
+            if pk > 30.0 && per_bone.get(&id.0).map_or(true, |b| pk > b.1) { per_bone.insert(id.0, (sp, pk)); }
+        }
+        let moving: Vec<(Vec<f64>, f64)> = per_bone.into_values().collect();
+        let mut out = vec![];
+        if moving.len() >= 4 {
+            let act: Vec<f64> = (0..n).map(|f| moving.iter().map(|(sp, pk)| sp[f] / pk).sum::<f64>() / moving.len() as f64).collect();
+            let busy: Vec<usize> = (1..n).filter(|&f| act[f] > 0.25).collect();
+            if let (Some(&a), Some(&b)) = (busy.first(), busy.last()) {
+                let mut last: Option<usize> = None;
+                for f in a + 1..b {
+                    let still = moving.iter().filter(|(sp, pk)| sp[f] < 0.1 * pk).count();
+                    if (still as f64) < 0.7 * moving.len() as f64 { continue; }
+                    if last.map_or(true, |l| f > l + 1) { out.push(f); }
+                    last = Some(f);
+                }
+            }
+        }
+        out
+    };
     let flow = json!({
+        "sync_stops": sync,
         "stall": stall.map(|(v, f, lo, hi)| json!({"speed": r1(v), "frame": f, "around": [r1(lo), r1(hi)]})),
         "flights": flights,
         "jolt": jolt.map(|(dv, f)| json!({"dv_m_s": r1(dv), "frame": f})),
@@ -507,6 +539,7 @@ pub fn text(r: &Value) -> String {
     for x in fl["flights"].as_array().cloned().unwrap_or_default() {
         parts.push(format!("air f{}-{}: falls at {} m/s^2 (gravity -9.8), speed {}-{} m/s{}", x["from"], x["to"], x["fall_m_s2"], x["speed_min"], x["speed_max"], if x["ballistic"] == true { "" } else { " (not ballistic: use phase flight)" }));
     }
+    if let Some(xs) = fl["sync_stops"].as_array().filter(|a| !a.is_empty()) { parts.push(format!("sync: most joints stop together @f{} (keys arriving at once read as robotic; give parts their own timing with curve, or stagger)", xs.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(",f"))); }
     if let Some(x) = fl["jolt"].as_object() { parts.push(format!("jolt: body speed changes {} m/s in one frame @f{}", x["dv_m_s"], x["frame"])); }
     s += &format!("flow: {}\n", if parts.is_empty() { "smooth".to_string() } else { parts.join(" | ") });
     let fl = c["flung"].as_array().cloned().unwrap_or_default();
