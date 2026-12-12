@@ -2,6 +2,7 @@ mod api;
 mod canon;
 mod checks;
 mod compile;
+mod critic;
 mod demo;
 mod lang;
 mod limbs;
@@ -40,7 +41,7 @@ fn main() {
         }
         i += 1;
     }
-    let main_arg = match cmd.as_str() { "op" => "text", "set" => "text", "rig_map" | "new" => "rig", "look" => "time", "checkpoint" | "rollback" => "name", "compile" => "script", "demo_rig" => "style", _ => "" };
+    let main_arg = match cmd.as_str() { "op" => "text", "set" => "text", "rig_map" | "new" => "rig", "look" => "time", "checkpoint" | "rollback" => "name", "compile" => "script", "demo_rig" => "style", "critique" => "intent", _ => "" };
     if matches!(cmd.as_str(), "set" | "del" | "expand") && !pos.is_empty() && !a.contains_key("n") { a.insert("n".into(), json!(pos.remove(0))); }
     if !main_arg.is_empty() && !pos.is_empty() && !a.contains_key(main_arg) { a.insert(main_arg.into(), json!(pos.join(" "))); }
     match api::call(cmd, &Value::Object(a)) {

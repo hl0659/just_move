@@ -1,4 +1,4 @@
-# Just Move contract (v1.5)
+# Just Move contract (v1.6)
 
 Owner: the Rust core thread. Siblings (Blender bridge, video-to-motion) build against this file as it
 stands on `main`. Any change is announced in the **Changelog** at the bottom, never made silently.
@@ -350,6 +350,36 @@ padded with weight 0. Over `max_triangles` the bridge keeps an evenly spaced sub
 (holes, not decimation) and says so in `note`. `jm host_mesh` stores the file in the session; after
 that `jm render` needs no Blender.
 
+## 11. Critic pass (`jm critique`)
+
+The core prepares the material; it never calls a model. `jm critique -s S --intent "..."` writes
+into `<session>/critic/` (or `--out`): `keys.png` (up to 12 key moments, 6 per band, side and
+three-quarter rows, one shared camera), `strip.png` (every Nth frame from the side, about 30 cells,
+camera follows the body), `motion.png` (body height and travel, limb-end speeds, limb-end heights
+with authored contacts, largest per-frame joint rotation), `facts.md`, `prompt.md` and
+`request.json`:
+
+```json
+{"format": "jm.critic_request/1", "script_hash": "16 hex", "intent": "...", "body": "quadruped",
+ "prompt": "full prompt text", "images": [{"file": "keys.png", "what": "..."}],
+ "response_schema": {"JSON schema of the verdict"}}
+```
+
+The critic answers with a verdict:
+
+```json
+{"verdict": "pass" | "revise", "summary": "...",
+ "issues": [{"severity": "must_fix" | "should_fix" | "nitpick", "time": "0.80-1.00s", "part": "forelegs",
+             "seen": "...", "fix": "...", "confidence": "high" | "medium" | "low"}]}
+```
+
+`critique --verdict JSON_OR_PATH` extracts the first JSON object with a `verdict` field from the
+text, normalises severities, sets `verdict` to `revise` exactly when there is a must-fix issue, and
+stores it in `critic/verdict.json` (plus `critic/history.jsonl`) with the script hash of the package
+it judged. With `JM_CRITIC_CMD` set (or `--run "command"`), `critique` runs
+`command "<package dir>"` itself and reads the verdict from its stdout. Over MCP, `inline: true`
+returns the images and prompt in the tool result for hosts that cannot start a second model.
+
 ## Changelog
 
 - v1 (2026-12-11): first version.
@@ -379,3 +409,5 @@ that `jm render` needs no Blender.
   given for creatures too (capsule estimate) and carries `phase` when the low point is in a launch,
   flight, contact or strike phase; new `checks.flow`, `checks.flung`, `checks.phases`; creature limb
   joints appear in `joint_limits` with dof `fold(solved)` or `backward(solved)`.
+- v1.6 (2026-12-11), additive: section 11 (critic): core `critique`, `jm.critic_request/1`, the verdict
+  format. (PR 9 left its number to the merge, since PRs 5 and 7 both called their change v1.3.)
