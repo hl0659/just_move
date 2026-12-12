@@ -213,6 +213,7 @@ not to hide.
 | `rig.describe` | `{"armature": "Armature"}` (optional, default active) | a `jm.rig/1` object |
 | `clip.apply` | `{"clip": <jm.clip/1>, "armature": "...", "action": "name", "start_frame": 1, "replace": true}` | `{"action": "name", "frames": [1, 73], "verify_max_error_m": 0.0002}` |
 | `render.views` | `{"armature": "...", "frames": [1, 24], "views": ["front", "side", "top", "three_quarter"], "size": 512}` | `{"images": [{"frame": 1, "view": "front", "path": "/abs/x.png"}]}` |
+| `render.video` (v1.4) | `{"armature": "...", "frame_start": 1, "frame_end": 97, "views": ["three_quarter", "side"], "size": 384, "out_path": "/abs/x.mp4"}` | `{"path": "/abs/x.mp4", "frames": 97, "fps": 30, ...}` |
 | `pose.readback` | `{"armature": "...", "frames": [1, 24], "bones": ["..."]}` | `{"heads": {"bone": [[x,y,z], ...]}}` (rig.describe space as of v1.1, i.e. world, evaluated with constraints) |
 
 (v1.1) Bridge extensions, defined by the bridge thread and documented in `blender/`: `mesh.measure`
@@ -223,6 +224,11 @@ fields. The core does not call these yet.
 Frames in bridge params are **scene frames** (`start_frame` + clip frame). Paths are absolute on the
 Blender machine. `render.views` should be fast (workbench or EEVEE, small size); several frames and views
 may be tiled into one contact sheet, in which case return one image with `"view": "sheet"`.
+(v1.4) `render.video` params: `frame_start`, `frame_end` (scene frames, default the scene range), `views`
+(default `["three_quarter", "side"]`), `size` (pixels per view, even, 64-1024), `step` (every Nth frame;
+playback stays real time), `engine`, `facing`, `out_path` (absolute `.mp4`). Blender renders every frame
+with one fixed framing, tiles the views side by side and writes H.264 itself; returns `{"path", "frames",
+"frame_range", "step", "fps", "views", "size", "engine", "notes", "seconds"}`. `jm host_video` calls it.
 
 The same data can travel as files when no socket is available:
 `jm map rig.json -o profile.json`, `jm compile roar.jm --rig rig.json --profile profile.json -o clip.json`.
@@ -359,4 +365,5 @@ that `jm render` needs no Blender.
   optional `unit_m`. Section 6 text fixed: `pose.readback` has returned world space since v1.1.
 - v1.4 (2026-12-11), additive: profile `facing` ("-Y" default, "+Y" turned inside the core, section 1);
   `render.views` takes `facing`; bridge method `render.video` (MP4 of a frame range) and core `host_video`;
+  core `video` (MP4 from the core renderer, no Blender);
   `step ... peak SHARE` (section 8); report `checks.crouch` (section 9).

@@ -104,6 +104,7 @@ $J op -s demo 'clip wave fps 30 len 2s'
 $J op -s demo 'at 0.6s { upper_arm.R raise 60; lower_arm.R bend 70 }'
 $J look -s demo 0.6s
 $J render -s demo --out wave.png
+$J video -s demo --out wave.mp4 --open   # MP4 preview to watch, every frame, no Blender
 ```
 
 ### 2. Give it to your LLM
@@ -115,7 +116,8 @@ $J render -s demo --out wave.png
 ```
 
 The model should call `jm_help` first. It returns the whole language reference. `jm_render` returns
-the image itself, so the model can see its own work. Any agent with a shell can use the CLI
+the image itself, so the model can see its own work. `jm_video` writes an MP4 preview for you
+to watch (the model gets the file path; it cannot watch video itself). Any agent with a shell can use the CLI
 instead; the commands are the same.
 
 ### 3. On your rig in Blender
@@ -135,7 +137,7 @@ $J host_mesh -s roar           # optional, once: fetch the mesh so `render` draw
 $J op -s roar '...'            # author the motion
 $J host_apply -s roar          # bake keyframes; the bridge checks every bone against the core
 $J host_render -s roar --times 0s,1s
-$J host_video -s roar --out roar.mp4   # an MP4 of the whole clip, for you to watch
+$J host_video -s roar --out roar.mp4   # MP4 of the applied clip, rendered by Blender
 ```
 
 In Blender the **Just Move** sidebar tab also has a **Render MP4 preview** button for the active armature.
@@ -167,6 +169,8 @@ Measured on 2026-12-11 on a 4-core cloud machine with no GPU, one run each.
 | Contact sheet without Blender, 6 frames by 3 views at 256 px | 0.15 s mannequin, 0.22 s real mesh |
 | Same at 512 px | 0.66 to 0.74 s |
 | Blender start with a character loaded | 0.5 to 0.75 s |
+| MP4 preview without Blender, all 97 frames of the roar, 3 views at 320 px | 3.0 s mannequin, 3.3 s real mesh (Cesium Man) |
+| MP4 preview in Blender, same clip and size (Cycles on CPU) | 51 s (291 renders at 0.17 s each). Workbench on a desktop GPU should be much faster; not measured |
 | Apply the 97-frame roar in Blender | 0.04 to 0.14 s on plain rigs, 24 to 30 s on Rigify |
 | Blender render of the same sheet (Cycles on CPU) | 2.1 to 3.5 s at 256 px, 6.6 to 8.9 s at 512 px |
 
@@ -182,7 +186,7 @@ only the binary and `jm help` and made 8 to 12 tool calls. Almost all of that is
   Rigify, measured by the bridge.
 - **Cold tests:** two fresh models each wrote a motion from the help text alone
   ([examples/cold_tests](examples/cold_tests)).
-- `cargo test` in `core/` runs 14 tests. `python blender/tests/run_tests.py` runs the bridge on all rigs.
+- `cargo test` in `core/` runs 17 tests. `python blender/tests/run_tests.py` runs the bridge on all rigs.
 
 ## Honest limits
 
